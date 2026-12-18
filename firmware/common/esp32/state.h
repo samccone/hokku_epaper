@@ -21,7 +21,7 @@
 /* Validates RTC memory after POR / flash. Bumped whenever the RTC layout changes
  * (last: hokku_sched_t replaced the separate schedule globals), so an OTA into a
  * new layout starts from clean state instead of misreading the old bytes. */
-#define RTC_MAGIC            0x484F4B56  /* "HOKV" */
+#define RTC_MAGIC            0x484F4B57  /* "HOKW" */
 #define MAX_SPURIOUS_RESETS  3           /* cap on repeated spurious deep-sleep wakes */
 #define LOG_RING_SIZE        6144        /* log ring buffer size (RTC slow memory) */
 
@@ -69,6 +69,7 @@ extern uint8_t  consecutive_spurious_resets;
 
 extern uint8_t  last_sleep_mode;    /* LAST_SLEEP_MODE_* */
 extern uint8_t  pending_action;     /* ACTION_* */
+extern bool     has_displayed_image; /* true once an image is on the glass */
 
 /* Log ring buffer contents (drained by hokku_log / uploaded by hokku_net). */
 extern char     s_log_ring[LOG_RING_SIZE];

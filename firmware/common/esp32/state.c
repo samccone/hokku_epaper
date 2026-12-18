@@ -20,6 +20,7 @@ RTC_NOINIT_ATTR hokku_sched_t hokku_sched;
 RTC_NOINIT_ATTR uint8_t  consecutive_spurious_resets;
 RTC_NOINIT_ATTR uint8_t  last_sleep_mode;
 RTC_NOINIT_ATTR uint8_t  pending_action;
+RTC_NOINIT_ATTR bool     has_displayed_image;
 
 RTC_NOINIT_ATTR char     s_log_ring[LOG_RING_SIZE];
 RTC_NOINIT_ATTR uint16_t s_log_ring_head;
@@ -41,6 +42,7 @@ bool hokku_state_validate(void)
         consecutive_spurious_resets = 0;
         last_sleep_mode = LAST_SLEEP_MODE_NONE;
         pending_action = ACTION_NONE;
+        has_displayed_image = false;
         s_log_ring_head = 0;
         s_log_ring_used = 0;
         struct timeval tv = {0, 0};

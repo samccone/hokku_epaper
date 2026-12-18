@@ -6,12 +6,18 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/task.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_netif.h"
+#include "esp_timer.h"
 #include "esp_log.h"
 
-#define WIFI_CONNECT_TIMEOUT_MS  15000  /* per-network attempt; WPA3-SAE assoc + DHCP can be slow on mesh APs */
+#define WIFI_FAST_TIMEOUT_MS      7000   /* cached-BSSID reconnect budget */
+#define WIFI_FAST_MAX_TRIES       2
+#define WIFI_SCAN_TIMEOUT_MS      18000  /* full-scan budget (WPA3-SAE + DHCP on mesh APs) */
+#define WIFI_SCAN_MAX_TRIES       4
+#define WIFI_RETRY_DELAY_MS       350
 
 #define WIFI_CONNECTED_BIT BIT0
 #define WIFI_FAIL_BIT      BIT1
@@ -20,11 +26,14 @@ bool last_wifi_used_cache = false;
 
 static EventGroupHandle_t wifi_events;
 static bool               wifi_inited = false;
+static uint8_t            last_disconnect_reason = 0;
 
 static void wifi_event_handler(void *arg, esp_event_base_t base,
                                int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        const wifi_event_sta_disconnected_t *disc = (const wifi_event_sta_disconnected_t *)data;
+        last_disconnect_reason = disc ? disc->reason : 0;
         xEventGroupSetBits(wifi_events, WIFI_FAIL_BIT);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
@@ -62,6 +71,48 @@ static void wifi_init_once(void)
         return false;                                                           \
     }                                                                           \
 } while (0)
+
+/* Retry esp_wifi_connect() up to max_tries within total_timeout_ms so a single
+ * dropped WPA3-SAE handshake frame or mesh AP roam reject at weak RSSI does not
+ * abort the whole wake immediately. */
+static bool wifi_attempt_connect(int max_tries, int64_t total_timeout_ms, const char *phase)
+{
+    int64_t deadline_ms = (esp_timer_get_time() / 1000) + total_timeout_ms;
+    for (int attempt = 1; attempt <= max_tries; attempt++) {
+        int64_t remaining_ms = deadline_ms - (esp_timer_get_time() / 1000);
+        if (remaining_ms <= 0) {
+            break;
+        }
+        last_disconnect_reason = 0;
+        xEventGroupClearBits(wifi_events, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT);
+        esp_err_t err = esp_wifi_connect();
+        if (err != ESP_OK) {
+            ESP_LOGW("hokku", "esp_wifi_connect (%s %d/%d) -> %s",
+                     phase, attempt, max_tries, esp_err_to_name(err));
+            return false;
+        }
+
+        EventBits_t bits = xEventGroupWaitBits(
+            wifi_events,
+            WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
+            pdFALSE, pdFALSE, pdMS_TO_TICKS((uint32_t)remaining_ms));
+
+        if (bits & WIFI_CONNECTED_BIT) {
+            return true;
+        }
+        if (bits & WIFI_FAIL_BIT) {
+            ESP_LOGW("hokku", "WiFi %s attempt %d/%d disconnected (reason=%u)",
+                     phase, attempt, max_tries, (unsigned)last_disconnect_reason);
+            if (attempt < max_tries) {
+                vTaskDelay(pdMS_TO_TICKS(WIFI_RETRY_DELAY_MS));
+            }
+        } else {
+            ESP_LOGW("hokku", "WiFi %s attempt %d/%d timed out", phase, attempt, max_tries);
+            break;
+        }
+    }
+    return false;
+}
 
 bool wifi_connect(void)
 {
@@ -123,14 +174,15 @@ bool wifi_connect(void)
         }
 
         WIFI_TRY(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg));
-        xEventGroupClearBits(wifi_events, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT);
-        WIFI_TRY(esp_wifi_connect());
 
-        EventBits_t bits = xEventGroupWaitBits(wifi_events,
-            WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
-            pdFALSE, pdFALSE, pdMS_TO_TICKS(WIFI_CONNECT_TIMEOUT_MS));
+        bool connected;
+        if (wifi_cfg.sta.bssid_set) {
+            connected = wifi_attempt_connect(WIFI_FAST_MAX_TRIES, WIFI_FAST_TIMEOUT_MS, "fast");
+        } else {
+            connected = wifi_attempt_connect(WIFI_SCAN_MAX_TRIES, WIFI_SCAN_TIMEOUT_MS, "scan");
+        }
 
-        if (bits & WIFI_CONNECTED_BIT) {
+        if (connected) {
             wifi_ap_record_t ap;
             if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
                 wifi_channel = ap.primary;
@@ -151,14 +203,8 @@ bool wifi_connect(void)
             wifi_cfg.sta.channel = 0;
             wifi_cfg.sta.bssid_set = false;
             WIFI_TRY(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg));
-            xEventGroupClearBits(wifi_events, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT);
-            WIFI_TRY(esp_wifi_connect());
 
-            bits = xEventGroupWaitBits(wifi_events,
-                WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
-                pdFALSE, pdFALSE, pdMS_TO_TICKS(WIFI_CONNECT_TIMEOUT_MS));
-
-            if (bits & WIFI_CONNECTED_BIT) {
+            if (wifi_attempt_connect(WIFI_SCAN_MAX_TRIES, WIFI_SCAN_TIMEOUT_MS, "scan")) {
                 wifi_ap_record_t ap;
                 if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
                     wifi_channel = ap.primary;

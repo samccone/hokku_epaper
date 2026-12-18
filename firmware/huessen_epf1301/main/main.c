@@ -1188,17 +1188,30 @@ static hokku_fetch_action_t perform_refresh(const char *wake_label, int64_t boot
     if (o.action == HOKKU_FETCH_DISPLAY) {
         ESP_LOGI(TAG, "Displaying image...");
         split_and_display(img);
+        has_displayed_image = true;
         ESP_LOGI(TAG, "Image displayed.");
         /* No post-display BUSY check here: split_and_display's shutdown sequence
          * switches BUSY to OUTPUT and drives it LOW to bleed the signal line, so
          * reading the pin now would always read our own low output — a false
          * "display may be wedged". A genuinely stuck panel is caught during the
          * refresh by epaper_wait_busy()'s "BUSY timeout!". */
-    } else {
-        char msg[HOKKU_MSG_MAX];
-        if (hokku_msg_fetch_error(msg, sizeof(msg), &res, &o, config.image_url,
-                                  HOKKU_RETRY_HINT))
-            display_message(msg);
+    } else if (o.action == HOKKU_FETCH_BACKOFF && !res.ota_failed) {
+        /* Keep an already-displayed photo on the glass during transient WiFi or
+         * server hiccups. Only draw the error screen on cold boot (nothing shown
+         * yet) or after 5 consecutive failed wakes (~30+ min sustained outage). */
+        bool show_error = (!has_displayed_image && o.first_failure)
+                       || (has_displayed_image && o.failures == 5);
+        if (show_error) {
+            hokku_fetch_outcome_t draw_o = o;
+            draw_o.first_failure = true;
+            char msg[HOKKU_MSG_MAX];
+            if (hokku_msg_fetch_error(msg, sizeof(msg), &res, &draw_o, config.image_url,
+                                      HOKKU_RETRY_HINT))
+                display_message(msg);
+        } else {
+            ESP_LOGW(TAG, "Transient outage #%u (%s): keeping current image on glass",
+                     o.failures, o.reason ? o.reason : "?");
+        }
     }
     if (img) heap_caps_free(img);
     log_level_apply(usb_host_present());
