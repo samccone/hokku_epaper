@@ -81,3 +81,12 @@ python/config.json
 
 # pi-gen clone created by os/pi/build-image.sh (an embedded git repo)
 .pigen/
+
+# Local runtime state, backups, and downloaded firmware (never committed)
+backups/
+data/
+firmware/downloaded/
+
+# Lightweight Rust server build & runtime artifacts
+hokku-rs/target/
+hokku-rs/data/
