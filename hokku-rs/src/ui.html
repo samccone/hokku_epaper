@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hokku RS — E-Ink Frame Server</title>
+<style>
+  :root {
+    --paper: #EEEADF;
+    --card: #F7F4EE;
+    --sumi: #1F1B16;
+    --stone: #6B645A;
+    --bamboo: #C9BFA8;
+    --bamboo-soft: #E0D7C2;
+    --vermilion: #B83A2E;
+    --persimmon: #C9962B;
+    --matcha: #5B7A4E;
+    --indigo: #2E4F6E;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --mono: ui-monospace, "SF Mono", Consolas, Menlo, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--sans);
+    background: var(--paper);
+    color: var(--sumi);
+    line-height: 1.5;
+    padding: 24px 16px 48px;
+  }
+  main { max-width: 1120px; margin: 0 auto; }
+  header {
+    display: flex; align-items: baseline; justify-content: space-between;
+    flex-wrap: wrap; gap: 12px; margin-bottom: 24px;
+    border-bottom: 1px solid var(--bamboo); padding-bottom: 12px;
+  }
+  h1 { font-size: 1.6rem; font-weight: 600; letter-spacing: 0.01em; }
+  h2 { font-size: 1.2rem; font-weight: 600; margin-bottom: 12px; }
+  .meta { font-family: var(--mono); font-size: 0.82rem; color: var(--stone); }
+  .card {
+    background: var(--card); border: 1px solid var(--bamboo);
+    border-radius: 10px; padding: 18px 20px; margin-bottom: 20px;
+    box-shadow: 0 1px 2px rgba(31,27,22,0.06);
+  }
+  .row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+  .row label.lbl { min-width: 150px; font-weight: 600; font-size: 0.9rem; }
+  input[type="text"], input[type="url"], input[type="number"], select {
+    padding: 6px 10px; border: 1px solid var(--bamboo); border-radius: 6px;
+    background: #fff; color: var(--sumi); font-size: 0.9rem;
+  }
+  input[type="url"], input[type="text"] { flex: 1; min-width: 240px; }
+  input[type="number"] { width: 76px; }
+  .toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 0.9rem; cursor: pointer; }
+  .btn {
+    padding: 6px 14px; border-radius: 6px; border: 1px solid transparent;
+    font-size: 0.88rem; font-weight: 500; cursor: pointer;
+  }
+  .btn-primary { background: var(--indigo); color: #fff; }
+  .btn-primary:hover { background: #243f59; }
+  .btn-sec { background: transparent; color: var(--sumi); border-color: var(--bamboo); }
+  .btn-sec:hover { background: var(--bamboo-soft); }
+  .btn-danger { background: transparent; color: var(--vermilion); border-color: var(--vermilion); }
+  .btn-danger:hover { background: var(--vermilion); color: #fff; }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .pill {
+    display: inline-block; padding: 3px 10px; border-radius: 999px;
+    font-size: 0.8rem; font-weight: 600; border: 1px solid var(--bamboo);
+    color: var(--matcha);
+  }
+  .pill.busy { background: var(--persimmon); border-color: var(--persimmon); color: #fff; }
+  .pill.err { background: var(--vermilion); border-color: var(--vermilion); color: #fff; }
+  .grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+    gap: 14px; margin-top: 14px;
+  }
+  .img-card {
+    background: #fff; border: 1px solid var(--bamboo); border-radius: 8px;
+    overflow: hidden; display: flex; flex-direction: column;
+  }
+  .img-thumb {
+    width: 100%; aspect-ratio: 3 / 4; object-fit: cover; background: #e8e2d3;
+    cursor: pointer; display: block;
+  }
+  .img-body { padding: 8px 10px; font-size: 0.8rem; flex: 1; display: flex; flex-direction: column; gap: 6px; }
+  .img-name { font-family: var(--mono); word-break: break-all; font-size: 0.75rem; color: var(--sumi); }
+  .img-meta { color: var(--stone); font-size: 0.75rem; }
+  .img-actions { display: flex; gap: 6px; margin-top: auto; }
+  .img-actions .btn { padding: 3px 8px; font-size: 0.75rem; }
+  .upload-zone {
+    margin-top: 14px; padding: 20px; text-align: center;
+    border: 2px dashed var(--bamboo); border-radius: 8px; cursor: pointer;
+    color: var(--stone); font-size: 0.9rem;
+  }
+  .upload-zone:hover { border-color: var(--indigo); color: var(--sumi); }
+  .screen-item {
+    border: 1px solid var(--bamboo-soft); border-radius: 8px; padding: 12px 14px;
+    background: #fff; margin-bottom: 10px;
+  }
+  .toast {
+    position: fixed; bottom: 20px; right: 20px; background: var(--sumi); color: #fff;
+    padding: 10px 16px; border-radius: 8px; font-size: 0.88rem; opacity: 0;
+    transition: opacity 0.2s; pointer-events: none; z-index: 100;
+  }
+  .toast.show { opacity: 1; }
+  .modal-bg {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.65);
+    display: none; align-items: center; justify-content: center; padding: 20px; z-index: 200;
+  }
+  .modal-bg.open { display: flex; }
+  .modal-box {
+    background: var(--card); border-radius: 10px; padding: 16px; max-width: 90vw; max-height: 92vh;
+    display: flex; flex-direction: column; gap: 10px; align-items: center;
+  }
+  .modal-box img { max-width: 82vw; max-height: 78vh; border-radius: 4px; border: 1px solid var(--bamboo); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>Hokku RS</h1>
+      <div class="meta">Supra-Winner Color DBS · Spectra 6 13.3"</div>
+    </div>
+    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+      <span id="proc-pill" class="pill">Idle</span>
+      <span class="meta" id="server-time">—</span>
+    </div>
+  </header>
+
+  <section class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+      <h2 style="margin:0;">Images (<span id="pool-stat">0</span>)</h2>
+      <span class="meta">Last served: <strong id="last-served">-</strong></span>
+    </div>
+    <div class="grid" id="image-grid"></div>
+    <div class="upload-zone" onclick="document.getElementById('file-input').click()">
+      Drop photos here or click to upload (JPG, PNG, WebP, TIFF, BMP, GIF)
+      <input type="file" id="file-input" multiple accept="image/*" style="display:none;">
+    </div>
+  </section>
+
+  <section class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+      <h2 style="margin:0;">Google Photos Shared Album</h2>
+      <span id="gp-pill" class="pill">Not configured</span>
+    </div>
+    <p style="font-size:0.86rem;color:var(--stone);margin-bottom:12px;">
+      In Google Photos, open an album &rarr; <strong>Share</strong> &rarr; <strong>Create link</strong>, and paste it below. Manual uploads are never pruned.
+    </p>
+    <div class="row">
+      <label class="lbl" for="gp-url">Shared album link</label>
+      <input type="url" id="gp-url" placeholder="https://photos.app.goo.gl/...">
+    </div>
+    <div class="row">
+      <label class="lbl">Auto-sync</label>
+      <label class="toggle"><input type="checkbox" id="gp-enabled"> Enabled</label>
+      <span style="font-size:0.86rem;color:var(--stone);">Every</span>
+      <input type="number" id="gp-interval" min="1" max="1440" value="15">
+      <span style="font-size:0.86rem;color:var(--stone);">min</span>
+      <label class="toggle" style="margin-left:10px;"><input type="checkbox" id="gp-prune" checked> Remove deleted album photos</label>
+    </div>
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+      <button class="btn btn-primary" onclick="saveGphotos(true)">Save &amp; Sync</button>
+      <button class="btn btn-sec" onclick="saveGphotos(false)">Save</button>
+      <button class="btn btn-sec" id="gp-sync-btn" onclick="syncGphotosNow()">Sync now</button>
+      <span class="meta" id="gp-info"></span>
+    </div>
+    <div id="gp-err" style="color:var(--vermilion);font-size:0.85rem;margin-top:8px;display:none;"></div>
+  </section>
+
+  <section class="card">
+    <h2>Connected Screens</h2>
+    <div id="screens-list" class="meta">No screens have connected yet.</div>
+  </section>
+
+  <section class="card">
+    <h2>Settings</h2>
+    <div class="row">
+      <label class="lbl" for="cfg-times">Refresh times (HHMM)</label>
+      <input type="text" id="cfg-times" placeholder="0600, 1200, 1800">
+    </div>
+    <div class="row">
+      <label class="lbl" for="cfg-alg">Dithering engine</label>
+      <select id="cfg-alg">
+        <option value="color_dbs">Supra-Winner Color DBS (Best quality)</option>
+        <option value="mbv_blue_noise">MBV NPac Blue Noise (Fastest)</option>
+      </select>
+      <label class="toggle" style="margin-left:8px;"><input type="checkbox" id="cfg-bw" checked> Auto B&amp;W mode</label>
+      <label class="toggle" style="margin-left:8px;"><input type="checkbox" id="cfg-debug"> Debug fast refresh (180s)</label>
+    </div>
+    <div class="row">
+      <label class="lbl" for="cfg-crop">Crop-to-fill threshold</label>
+      <input type="number" id="cfg-crop" min="0" max="1" step="0.05" value="0.25">
+      <span class="meta">0 = letterbox only, 0.25 = crop mild aspect mismatch</span>
+    </div>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;">
+      <button class="btn btn-primary" onclick="saveConfig()">Save settings</button>
+      <button class="btn btn-sec" onclick="clearCache()">Rebuild dither cache</button>
+    </div>
+  </section>
+</main>
+
+<div class="modal-bg" id="preview-modal" onclick="this.classList.remove('open')">
+  <div class="modal-box" onclick="event.stopPropagation()">
+    <strong id="preview-title" class="meta"></strong>
+    <img id="preview-img" src="" alt="Dithered e-ink preview">
+    <button class="btn btn-sec" onclick="document.getElementById('preview-modal').classList.remove('open')">Close</button>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+let gpHydrated = false;
+let gpSavedUrl = '';
+let cfgHydrated = false;
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  setTimeout(() => el.classList.remove('show'), 3200);
+}
+
+function openPreview(name) {
+  document.getElementById('preview-title').textContent = name + ' (Spectra 6 dithered preview)';
+  document.getElementById('preview-img').src = '/hokku/api/preview/' + encodeURIComponent(name) + '?t=' + Date.now();
+  document.getElementById('preview-modal').classList.add('open');
+}
+
+async function showNext(name) {
+  const r = await fetch('/hokku/api/show_next/' + encodeURIComponent(name), { method: 'POST' });
+  const d = await r.json();
+  toast(r.ok ? 'Queued next: ' + name : (d.error || 'Error'));
+  refresh();
+}
+
+async function delImg(name) {
+  if (!confirm('Delete ' + name + '?')) return;
+  const r = await fetch('/hokku/api/images/' + encodeURIComponent(name), { method: 'DELETE' });
+  toast(r.ok ? 'Deleted ' + name : 'Delete failed');
+  refresh();
+}
+
+async function setScreenOrient(name, orientation) {
+  const r = await fetch('/hokku/api/screens/' + encodeURIComponent(name) + '/config', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ orientation })
+  });
+  toast(r.ok ? name + ' set to ' + orientation : 'Update failed');
+  refresh();
+}
+
+async function saveGphotos(syncNow) {
+  const url = document.getElementById('gp-url').value.trim();
+  const enEl = document.getElementById('gp-enabled');
+  if (syncNow && url && !gpSavedUrl && !enEl.checked) enEl.checked = true;
+  const body = {
+    album_url: url,
+    enabled: url ? enEl.checked : false,
+    interval_minutes: parseInt(document.getElementById('gp-interval').value, 10) || 15,
+    prune_removed: document.getElementById('gp-prune').checked,
+    sync_now: !!syncNow && !!url
+  };
+  const r = await fetch('/hokku/api/gphotos', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  const d = await r.json();
+  if (!r.ok) {
+    toast(d.error || 'Save failed');
+    const e = document.getElementById('gp-err');
+    e.textContent = d.error || 'Save failed';
+    e.style.display = 'block';
+    return;
+  }
+  gpHydrated = false;
+  toast(body.sync_now ? 'Saved — syncing album…' : 'Saved');
+  setTimeout(refresh, 800);
+}
+
+async function syncGphotosNow() {
+  const r = await fetch('/hokku/api/gphotos/sync', { method: 'POST' });
+  const d = await r.json();
+  toast(r.ok ? 'Syncing Google Photos…' : (d.error || 'Sync failed'));
+  setTimeout(refresh, 800);
+}
+
+async function loadConfig() {
+  const r = await fetch('/hokku/api/config');
+  if (!r.ok) return;
+  const c = await r.json();
+  document.getElementById('cfg-times').value = (c.refresh_image_at_time || []).join(', ');
+  document.getElementById('cfg-alg').value = c.dither_algorithm || 'color_dbs';
+  document.getElementById('cfg-bw').checked = c.bw_auto_detect !== false;
+  document.getElementById('cfg-debug').checked = !!c.debug_fast_refresh;
+  document.getElementById('cfg-crop').value = c.crop_to_fill_threshold ?? 0.25;
+  cfgHydrated = true;
+}
+
+async function saveConfig() {
+  const times = document.getElementById('cfg-times').value
+    .split(/[,\s]+/).map(s => s.trim()).filter(Boolean);
+  const body = {
+    refresh_image_at_time: times,
+    dither_algorithm: document.getElementById('cfg-alg').value,
+    bw_auto_detect: document.getElementById('cfg-bw').checked,
+    debug_fast_refresh: document.getElementById('cfg-debug').checked,
+    crop_to_fill_threshold: parseFloat(document.getElementById('cfg-crop').value) || 0.0
+  };
+  const r = await fetch('/hokku/api/config', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  toast(r.ok ? 'Settings saved' : 'Failed to save settings');
+  refresh();
+}
+
+async function clearCache() {
+  const r = await fetch('/hokku/api/clear_cache', { method: 'POST' });
+  toast(r.ok ? 'Cache cleared — re-dithering…' : 'Failed');
+  refresh();
+}
+
+document.getElementById('file-input').addEventListener('change', async (e) => {
+  const files = e.target.files;
+  if (!files || !files.length) return;
+  const fd = new FormData();
+  for (const f of files) fd.append('file', f);
+  const r = await fetch('/hokku/api/upload', { method: 'POST', body: fd });
+  const d = await r.json();
+  toast(r.ok ? `Uploaded ${(d.uploaded || []).length} image(s)` : (d.error || 'Upload failed'));
+  e.target.value = '';
+  refresh();
+});
+
+async function refresh() {
+  try {
+    const r = await fetch('/hokku/api/status');
+    const d = await r.json();
+    document.getElementById('server-time').textContent = d.server_time || '';
+    document.getElementById('pool-stat').textContent =
+      d.pool_size === d.upload_size ? `${d.pool_size}` : `${d.pool_size} / ${d.upload_size} ready`;
+    document.getElementById('last-served').textContent = d.last_served || '-';
+
+    const pill = document.getElementById('proc-pill');
+    if (d.converting) {
+      pill.className = 'pill busy';
+      pill.textContent = `Dithering ${d.converting_done}/${d.converting_total} (${d.converting_name || ''})`;
+    } else {
+      pill.className = 'pill';
+      pill.textContent = 'Idle';
+    }
+
+    // Images grid
+    const grid = document.getElementById('image-grid');
+    const imgs = d.images || [];
+    grid.innerHTML = imgs.map(im => {
+      const nextTag = d.next_override === im.name ? ' · <strong>NEXT</strong>' : '';
+      const dims = im.width ? `${im.width}×${im.height}` : '';
+      const secs = im.render_seconds != null ? ` · ${im.render_seconds.toFixed(1)}s` : '';
+      const st = im.status === 'ok' ? '' : ` · <span style="color:var(--persimmon)">${im.status}</span>`;
+      const thumbUrl = '/hokku/api/thumb/' + encodeURIComponent(im.name);
+      return `<div class="img-card">
+        <img class="img-thumb" src="${thumbUrl}" alt="${im.name}" onclick="openPreview('${im.name.replace(/'/g, "\\'")}')">
+        <div class="img-body">
+          <div class="img-name">${im.name}</div>
+          <div class="img-meta">${dims}${secs}${st}${nextTag}</div>
+          <div class="img-actions">
+            <button class="btn btn-sec" onclick="showNext('${im.name.replace(/'/g, "\\'")}')" ${im.status !== 'ok' ? 'disabled' : ''}>Show next</button>
+            <button class="btn btn-danger" onclick="delImg('${im.name.replace(/'/g, "\\'")}')">Delete</button>
+          </div>
+        </div>
+      </div>`;
+    }).join('') || '<div class="meta">No images yet. Upload photos or connect a Google Photos album below.</div>';
+
+    // Google Photos
+    const gp = d.gphotos || {};
+    const gc = gp.config || {};
+    const gs = gp.status || {};
+    gpSavedUrl = gc.album_url || '';
+    if (!gpHydrated) {
+      document.getElementById('gp-url').value = gc.album_url || '';
+      document.getElementById('gp-enabled').checked = !!gc.enabled;
+      document.getElementById('gp-interval').value = gc.interval_minutes || 15;
+      document.getElementById('gp-prune').checked = gc.prune_removed !== false;
+      gpHydrated = true;
+    }
+    const gpill = document.getElementById('gp-pill');
+    if (gs.syncing) { gpill.className = 'pill busy'; gpill.textContent = 'Syncing…'; }
+    else if (!gc.album_url) { gpill.className = 'pill'; gpill.textContent = 'Not configured'; }
+    else if (gs.last_error) { gpill.className = 'pill err'; gpill.textContent = 'Error'; }
+    else { gpill.className = 'pill'; gpill.textContent = gc.enabled ? `Every ${gc.interval_minutes}m` : 'Paused'; }
+
+    document.getElementById('gp-sync-btn').disabled = !!gs.syncing || !gc.album_url;
+    const parts = [];
+    if (gs.album_title) parts.push(`"${gs.album_title}"`);
+    if (gs.synced_count) parts.push(`${gs.synced_count} synced`);
+    if (gs.skipped_videos) parts.push(`${gs.skipped_videos} video(s) skipped`);
+    if (gs.last_ok_at) parts.push(`Last OK ${gs.last_ok_at.replace('T', ' ')}`);
+    document.getElementById('gp-info').textContent = parts.join(' · ');
+    const gerr = document.getElementById('gp-err');
+    gerr.textContent = gs.last_error || '';
+    gerr.style.display = gs.last_error ? 'block' : 'none';
+
+    // Screens
+    const scEl = document.getElementById('screens-list');
+    const screens = Object.values(d.screens || {});
+    if (!screens.length) {
+      scEl.textContent = 'No screens have connected yet.';
+    } else {
+      scEl.innerHTML = screens.map(s => {
+        const batt = s.battery_mv ? `${s.battery_percent}% (${s.battery_mv} mV)` : '—';
+        const orient = (s.config && s.config.orientation) || 'portrait';
+        return `<div class="screen-item">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+            <strong>${s.name}</strong>
+            <span class="meta">${s.ip || ''} · ${s.mac || ''} · FW ${s.firmware_version || '?'} · Battery ${batt}</span>
+          </div>
+          <div class="meta" style="margin-top:6px;">
+            Last seen: ${s.last_seen || '—'} · Next wake: ${s.next_update_at || '—'} · Showing: ${s.last_served || '—'}
+          </div>
+          <div style="margin-top:8px;display:flex;gap:8px;align-items:center;">
+            <span class="meta">Orientation:</span>
+            <button class="btn ${orient === 'portrait' ? 'btn-primary' : 'btn-sec'}" onclick="setScreenOrient('${s.name.replace(/'/g, "\\'")}', 'portrait')">Portrait</button>
+            <button class="btn ${orient === 'landscape' ? 'btn-primary' : 'btn-sec'}" onclick="setScreenOrient('${s.name.replace(/'/g, "\\'")}', 'landscape')">Landscape</button>
+          </div>
+        </div>`;
+      }).join('');
+    }
+  } catch (_) {}
+}
+
+loadConfig().then(refresh);
+setInterval(refresh, 4000);
+</script>
+</body>
+</html>
