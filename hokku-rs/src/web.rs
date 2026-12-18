@@ -33,6 +33,9 @@ pub fn build_router(state: WebState) -> Router {
         // ESP32 firmware protocol (both with and without trailing slash)
         .route("/hokku/screen/", get(serve_screen).post(serve_screen))
         .route("/hokku/screen", get(serve_screen).post(serve_screen))
+        // Lightweight A/B OTA endpoints (active when data/ota/{version.txt,app.bin,nvs.bin} exist)
+        .route("/hokku/firmware.bin", get(serve_firmware_bin))
+        .route("/hokku/firmware-config", get(serve_firmware_config))
         // Status & Images
         .route("/hokku/api/status", get(api_status))
         .route(
@@ -77,12 +80,18 @@ async fn serve_screen(
     let fw_version = header_str(&headers, "X-Firmware-Version");
     let fw_build = header_str(&headers, "X-Firmware-Build");
     let battery_mv = header_str(&headers, "X-Battery-mV").and_then(|s| s.parse::<u32>().ok());
-    let cal_ppm = header_str(&headers, "X-Frame-State").and_then(|raw| {
-        serde_json::from_str::<Value>(&raw)
-            .ok()
-            .and_then(|v| v.get("cal_ppm")?.as_i64())
-            .map(|n| n as i32)
-    });
+    let frame_state_json = header_str(&headers, "X-Frame-State")
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    let cal_ppm = frame_state_json
+        .as_ref()
+        .and_then(|v| v.get("cal_ppm")?.as_i64())
+        .map(|n| n as i32);
+    let ota_capable = frame_state_json
+        .as_ref()
+        .and_then(|v| v.get("ota")?.as_i64())
+        .map(|n| n != 0)
+        .unwrap_or(false);
+    let fw_version_for_ota = fw_version.clone();
     let log_body = if body.is_empty() {
         None
     } else {
@@ -137,7 +146,80 @@ async fn serve_screen(
         h.insert("X-Screen-Name", v);
     }
 
+    // Signal OTA upgrade when data/ota/{version.txt,app.bin,nvs.bin} exist and device is on an older version
+    if ota_capable {
+        if let Some(target_ver) = pending_ota_version(&state).await {
+            if fw_version_for_ota.as_deref() != Some(target_ver.as_str()) {
+                if let Ok(v) = HeaderValue::from_str(&target_ver) {
+                    tracing::info!(
+                        "Signalling OTA update to {} ({} -> {})",
+                        res.screen_name,
+                        fw_version_for_ota.as_deref().unwrap_or("?"),
+                        target_ver
+                    );
+                    h.insert("X-Firmware-Update", v);
+                }
+            }
+        }
+    }
+
     response
+}
+
+async fn ota_dir(state: &WebState) -> std::path::PathBuf {
+    let upload_dir = state.library.config.read().await.upload_dir.clone();
+    upload_dir
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("ota")
+}
+
+async fn pending_ota_version(state: &WebState) -> Option<String> {
+    let dir = ota_dir(state).await;
+    if !dir.join("app.bin").is_file() || !dir.join("nvs.bin").is_file() {
+        return None;
+    }
+    let ver = std::fs::read_to_string(dir.join("version.txt")).ok()?;
+    let ver = ver.trim().to_string();
+    if ver.is_empty() { None } else { Some(ver) }
+}
+
+async fn serve_firmware_bin(State(state): State<WebState>) -> Response {
+    let path = ota_dir(&state).await.join("app.bin");
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let mut r = (StatusCode::OK, bytes).into_response();
+            r.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            r.headers_mut().insert(
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment; filename=hokku-app.bin"),
+            );
+            r
+        }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn serve_firmware_config(State(state): State<WebState>) -> Response {
+    let path = ota_dir(&state).await.join("nvs.bin");
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let mut r = (StatusCode::OK, bytes).into_response();
+            r.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            r.headers_mut().insert(
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment; filename=hokku-nvs.bin"),
+            );
+            r
+        }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn api_status(State(state): State<WebState>) -> Json<Value> {
