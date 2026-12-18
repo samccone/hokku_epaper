@@ -85,7 +85,7 @@ impl Default for AppConfig {
             prepare_contrast: 1.02,
             prepare_usm_radius: 1.0,
             prepare_usm_amount: 15.0,
-            dbs_max_passes: 8,
+            dbs_max_passes: 6,
             poll_interval_seconds: 10,
         }
     }
@@ -121,7 +121,7 @@ impl AppConfig {
     pub fn render_slug(&self) -> String {
         use sha2::{Digest, Sha256};
         let key = format!(
-            "v1|{}|bw={}|crop={:.3}|con={:.3}|usmr={:.2}|usma={:.1}|p={}",
+            "v2-yn138|{}|bw={}|crop={:.3}|con={:.3}|usmr={:.2}|usma={:.1}|p={}",
             self.dither_algorithm.as_str(),
             self.bw_auto_detect,
             self.crop_to_fill_threshold,

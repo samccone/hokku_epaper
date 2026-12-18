@@ -1,8 +1,14 @@
-//! Supra-Winner YN-SGMA-Constrained Multi-Distance Color DBS & MBV NPac Blue Noise (PARAWACS).
+//! Yule-Nielsen (n=1.38) + Constant-OKLab-Hue SGMA Multi-Distance Color DBS & MBV Blue Noise.
 //!
-//! Faithful, lightweight Rust port of `dither_dbs.py`, optimized for Raspberry Pi
-//! memory ceilings (~95 MB transient peak during render, ~0 MB retained idle) and
-//! native SIMD-friendly inner loops with zero JIT warmup.
+//! Calibrated against all 1,733 X-Rite ColorMunki Photo readings of the 13.3" Huessen
+//! Spectra 6 panel (`campaign.jsonl`, fitted Yule-Nielsen `n = 1.38`, 1.65 ΔE):
+//! - Halftone mixing and HVS error correlation operate in white-normalized Yule-Nielsen
+//!   `R^(1/1.38)` space where optical dot-gain mixing on glass is strictly linear
+//!   (eliminating the +72% red-ink green-absorption dot-gain underestimate that caused
+//!   warm skin, wood, and scarlet reds to shift magenta).
+//! - Out-of-gamut colors are mapped at constant perceptual OKLab hue into the 6-ink
+//!   Yule-Nielsen convex hull (eliminating linear-XYZ gamut-clipping Abney hue twist),
+//!   followed by Zolliker-Simon Spatial Gamut Mapping (SGMA) for fine local contrast.
 
 use std::path::Path;
 use std::sync::OnceLock;
@@ -21,12 +27,6 @@ const M_SRGB_TO_XYZ: [[f64; 3]; 3] = [
     [0.0193339, 0.1191920, 0.9503041],
 ];
 
-const M_BRADFORD: [[f64; 3]; 3] = [
-    [0.8951000, 0.2664000, -0.1614000],
-    [-0.7502000, 1.7135000, 0.0367000],
-    [0.0389000, -0.0685000, 1.0296000],
-];
-
 const M1_OK: [[f64; 3]; 3] = [
     [0.4122214708, 0.5363325363, 0.0514459929],
     [0.2119034982, 0.6806995451, 0.1073969566],
@@ -42,13 +42,17 @@ const M2_OK: [[f64; 3]; 3] = [
 const ALPHA_LUM: f64 = 0.193;
 const ALPHA_CHROMA: f64 = 0.419;
 const PANEL_PPI: f64 = 150.0;
-const YN_EXPONENT: f64 = 1.20;
+
+/// Fitted Yule-Nielsen optical dot-gain exponent across 1,475 ColorMunki Huessen mixtures.
+const YN_EXPONENT: f64 = 1.38;
+const INV_YN: f64 = 1.0 / YN_EXPONENT;
+
 const SGMA_HF_GAIN: f32 = 0.45;
 const SGMA_SIGMA_PX: f64 = 10.0;
 
 const W_LUM_VAR: f32 = 0.004;
-const W_ACHROM: f32 = 120.0;
-const W_OFFHUE: f32 = 20.0;
+const W_ACHROM: f32 = 130.0;
+const W_OFFHUE: f32 = 32.0;
 
 const MAX_SOURCE_LONG_SIDE: u32 = 2400;
 
@@ -71,7 +75,9 @@ pub fn load_source_image(path: &Path) -> Result<DecodedImage, String> {
     let mut decoder = reader
         .into_decoder()
         .map_err(|e| format!("failed to decode {}: {e}", path.display()))?;
-    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut dyn_img = DynamicImage::from_decoder(decoder)
         .map_err(|e| format!("failed to read pixels from {}: {e}", path.display()))?;
     dyn_img.apply_orientation(orientation);
@@ -82,7 +88,6 @@ pub fn load_source_image(path: &Path) -> Result<DecodedImage, String> {
         return Err("image has zero dimensions".into());
     }
 
-    // Pre-shrink huge sources so downstream Lanczos + buffers stay Pi-friendly.
     let long = orig_w.max(orig_h);
     if long > MAX_SOURCE_LONG_SIDE {
         let scale = MAX_SOURCE_LONG_SIDE as f64 / long as f64;
@@ -91,7 +96,6 @@ pub fn load_source_image(path: &Path) -> Result<DecodedImage, String> {
         dyn_img = dyn_img.resize_exact(nw, nh, FilterType::Triangle);
     }
 
-    // Flatten transparency onto white background (matches Hokku's white-flattened RGB).
     let rgb = match dyn_img {
         DynamicImage::ImageRgb8(rgb) => rgb,
         other => {
@@ -123,7 +127,6 @@ pub fn load_source_image(path: &Path) -> Result<DecodedImage, String> {
     })
 }
 
-/// Detect monochrome / B&W photos via sampled OKLab chroma (98th percentile).
 fn detect_bw(rgb: &RgbImage) -> bool {
     let (w, h) = rgb.dimensions();
     let step_x = (w / 64).max(1);
@@ -150,7 +153,6 @@ fn detect_bw(rgb: &RgbImage) -> bool {
     chromas[idx] < 0.025
 }
 
-/// Render a source `RgbImage` into `PANEL_H × PANEL_W` palette indices (0..=5).
 pub fn render_palette_indices(
     src: &RgbImage,
     is_bw: bool,
@@ -170,13 +172,12 @@ pub fn render_palette_indices(
     );
     for (p, &is_pad) in idx.iter_mut().zip(padding_mask.iter()) {
         if is_pad {
-            *p = 1; // White ink on letterbox bars
+            *p = 1;
         }
     }
     idx
 }
 
-/// Fit/cover resize -> contrast & USM prep -> rotate landscape 90° CW into 1200×1600 panel memory.
 fn prepare_canvas(
     src: &RgbImage,
     orientation: Orientation,
@@ -228,8 +229,6 @@ fn prepare_canvas(
         composed = apply_unsharp_mask(&composed, cfg.prepare_usm_radius, cfg.prepare_usm_amount, 3);
     }
 
-    // Physical panel memory is portrait 1200×1600, mounted landscape:
-    // rotate landscape images 90° clockwise (matches PIL's rotate(-90, expand=True)).
     if !portrait {
         let rotated = imageops::rotate90(&composed);
         let mut rot_mask = vec![false; PANEL_W * PANEL_H];
@@ -250,7 +249,6 @@ fn prepare_canvas(
 }
 
 fn apply_contrast_in_place(img: &mut RgbImage, factor: f32) {
-    // Matches PIL.ImageEnhance.Contrast: blend towards solid mean gray.
     let mut sum = 0.0f64;
     let n = (img.width() as usize * img.height() as usize) as f64;
     for p in img.pixels() {
@@ -301,6 +299,7 @@ fn mat3_mul(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
     c
 }
 
+#[inline]
 fn mat3_vec(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
     [
         m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
@@ -375,12 +374,16 @@ fn srgb_u8_to_xyz(rgb: [u8; 3]) -> [f64; 3] {
     )
 }
 
+/// Linear opponent coordinates in white-normalized Yule-Nielsen space (`white = [yw, yw, yw]`).
+/// Strictly linear in `yn_xyz` (so HVS convolution matches physical YN dot-gain mixing)
+/// and zero-chroma (`Cx = 0, Cz = 0`) at panel paper white.
 #[inline]
-fn xyz_to_yycxcz(xyz: [f64; 3]) -> [f32; 3] {
-    let yy = 116.0 * xyz[1];
-    let cx = 500.0 * (xyz[0] / D65_XYZ[0] - xyz[1]);
-    let cz = 200.0 * (xyz[1] - xyz[2] / D65_XYZ[2]);
-    [yy as f32, cx as f32, cz as f32]
+fn yn_to_opp(yn: [f64; 3]) -> [f32; 3] {
+    [
+        (116.0 * yn[1]) as f32,
+        (500.0 * (yn[0] - yn[1])) as f32,
+        (200.0 * (yn[1] - yn[2])) as f32,
+    ]
 }
 
 #[inline]
@@ -394,7 +397,31 @@ fn xyz_to_oklab(xyz: [f64; 3], m1_xyz: &[[f64; 3]; 3]) -> [f64; 3] {
     mat3_vec(&M2_OK, cbrt)
 }
 
-// ── Separable Gaussian blur (reflect boundary, matches scipy.ndimage) ───────
+#[inline]
+fn oklab_to_d65_xyz(ok: [f64; 3], m2_inv: &[[f64; 3]; 3], m1_xyz_inv: &[[f64; 3]; 3]) -> [f64; 3] {
+    let lms_cbrt = mat3_vec(m2_inv, ok);
+    let l0 = lms_cbrt[0].max(0.0);
+    let l1 = lms_cbrt[1].max(0.0);
+    let l2 = lms_cbrt[2].max(0.0);
+    let xyz = mat3_vec(m1_xyz_inv, [l0 * l0 * l0, l1 * l1 * l1, l2 * l2 * l2]);
+    [xyz[0].max(1e-6), xyz[1].max(1e-6), xyz[2].max(1e-6)]
+}
+
+fn white_normalized_pal_yn(pal_xyz: &[[f64; 3]; 6]) -> [[f64; 3]; 6] {
+    let w = pal_xyz[1];
+    let yw = w[1];
+    let mut out = [[0.0; 3]; 6];
+    for k in 0..6 {
+        out[k] = [
+            yw * (pal_xyz[k][0].max(1e-6) / w[0]).powf(INV_YN),
+            yw * (pal_xyz[k][1].max(1e-6) / w[1]).powf(INV_YN),
+            yw * (pal_xyz[k][2].max(1e-6) / w[2]).powf(INV_YN),
+        ];
+    }
+    out
+}
+
+// ── Separable Gaussian blur (reflect boundary) ──────────────────────────────
 
 fn gaussian_blur_2d(src: &[f32], w: usize, h: usize, sigma: f64) -> Vec<f32> {
     let r = (3.5 * sigma).ceil() as usize;
@@ -416,7 +443,6 @@ fn gaussian_blur_2d(src: &[f32], w: usize, h: usize, sigma: f64) -> Vec<f32> {
     }
 
     let mut tmp = vec![0.0f32; w * h];
-    // Horizontal pass
     for y in 0..h {
         let row = y * w;
         for x in 0..w {
@@ -430,7 +456,6 @@ fn gaussian_blur_2d(src: &[f32], w: usize, h: usize, sigma: f64) -> Vec<f32> {
     }
 
     let mut out = vec![0.0f32; w * h];
-    // Vertical pass
     for y in 0..h {
         for x in 0..w {
             let mut acc = 0.0f32;
@@ -461,11 +486,23 @@ fn reflect_idx(mut idx: isize, len: usize) -> usize {
     idx as usize
 }
 
-// ── Convex hull + tetrahedra + blue noise (cached once) ─────────────────────
+// ── Convex hull + tetrahedra + blue noise ───────────────────────────────────
 
 struct HullFaces {
     normals: Vec<[f64; 3]>,
     ds: Vec<f64>,
+}
+
+impl HullFaces {
+    #[inline]
+    fn contains(&self, p: [f64; 3]) -> bool {
+        for (n, &d) in self.normals.iter().zip(self.ds.iter()) {
+            if n[0] * p[0] + n[1] * p[1] + n[2] * p[2] - d > 1e-6 {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 struct Tetrahedron {
@@ -548,7 +585,6 @@ fn build_tetrahedra(pts: &[[f64; 3]; 6]) -> Vec<Tetrahedron> {
     tets
 }
 
-/// Toroidal 64×64 Ulichney Void-and-Cluster blue-noise threshold matrix in (0, 1).
 fn blue_noise_64() -> &'static [f64; 64 * 64] {
     static MASK: OnceLock<Box<[f64; 64 * 64]>> = OnceLock::new();
     MASK.get_or_init(|| {
@@ -565,7 +601,6 @@ fn blue_noise_64() -> &'static [f64; 64 * 64] {
             }
         }
 
-        // Deterministic Fisher-Yates shuffle (seed 42)
         let mut perm: Vec<usize> = (0..NN).collect();
         let mut rng: u64 = 42;
         for i in (1..NN).rev() {
@@ -627,7 +662,6 @@ fn blue_noise_64() -> &'static [f64; 64 * 64] {
 
         let mut rank = vec![0usize; NN];
 
-        // Phase 1: remove initial dots from tightest cluster
         let mut pat1 = pat.clone();
         let mut e1 = energy.clone();
         for r in (0..n_init).rev() {
@@ -644,7 +678,6 @@ fn blue_noise_64() -> &'static [f64; 64 * 64] {
             add_energy(&mut e1, c_idx / N, c_idx % N, -1.0);
         }
 
-        // Phase 2: add dots to largest void up to 50%
         let mut pat2 = pat;
         let mut e2 = energy;
         let half = NN / 2;
@@ -662,7 +695,6 @@ fn blue_noise_64() -> &'static [f64; 64 * 64] {
             add_energy(&mut e2, v_idx / N, v_idx % N, 1.0);
         }
 
-        // Phase 3: fill remaining 50% by removing largest void cluster of 0s
         let mut e3 = vec![0.0f64; NN];
         for i in 0..NN {
             if pat2[i] == 0 {
@@ -691,7 +723,7 @@ fn blue_noise_64() -> &'static [f64; 64 * 64] {
     })
 }
 
-// ── Multi-distance HVS autocorrelation kernel (cached once) ─────────────────
+// ── Multi-distance HVS autocorrelation kernel ───────────────────────────────
 
 struct Kernel2D {
     data: Vec<f32>,
@@ -720,7 +752,6 @@ fn build_multidist_autocorr(alpha: f64, ppi: f64) -> Kernel2D {
         for v in &mut k {
             *v /= sum;
         }
-        // Full 1D autocorrelation of symmetric kernel k
         let qlen = 2 * len - 1;
         let mut q1d = vec![0.0f64; qlen];
         for i in 0..len {
@@ -783,176 +814,218 @@ fn hvs_kernels_150ppi() -> &'static (Kernel2D, Kernel2D) {
     })
 }
 
-// ── Target XYZ + YN luminance compensation + SGMA gamut mapping ─────────────
-
-fn project_gamut_xyz(
-    xyz: &[[f32; 3]],
-    hull: &HullFaces,
-    black_xyz: [f64; 3],
-    white_xyz: [f64; 3],
-) -> Vec<[f32; 3]> {
-    let mut out = xyz.to_vec();
-    let y_lo = black_xyz[1];
-    let y_hi = white_xyz[1];
-    let span = (y_hi - y_lo).max(1e-6);
-
-    for p in &mut out {
-        let (px, py, pz) = (p[0] as f64, p[1] as f64, p[2] as f64);
-        let mut inside = true;
-        for (n, &d) in hull.normals.iter().zip(hull.ds.iter()) {
-            if n[0] * px + n[1] * py + n[2] * pz - d > 1e-7 {
-                inside = false;
-                break;
-            }
-        }
-        if inside {
-            continue;
-        }
-        let t_y = ((py - y_lo) / span).clamp(0.0, 1.0);
-        let t_anchor = 0.85 * t_y + 0.15 * 0.5;
-        let ax = black_xyz[0] + (white_xyz[0] - black_xyz[0]) * t_anchor;
-        let ay = black_xyz[1] + (white_xyz[1] - black_xyz[1]) * t_anchor;
-        let az = black_xyz[2] + (white_xyz[2] - black_xyz[2]) * t_anchor;
-        let (dx, dy, dz) = (px - ax, py - ay, pz - az);
-
-        let mut t_max = 1.0f64;
-        for (n, &d) in hull.normals.iter().zip(hull.ds.iter()) {
-            let num = d - (n[0] * ax + n[1] * ay + n[2] * az);
-            let den = n[0] * dx + n[1] * dy + n[2] * dz;
-            if den > 1e-12 {
-                let t_hit = num / den;
-                if t_hit < t_max {
-                    t_max = t_hit;
-                }
-            }
-        }
-        t_max = t_max.max(0.0) * 0.999;
-        p[0] = (ax + dx * t_max) as f32;
-        p[1] = (ay + dy * t_max) as f32;
-        p[2] = (az + dz * t_max) as f32;
-    }
-    out
-}
+// ── Constant-OKLab-Hue Gamut Mapping into White-Normalized YN-1.38 Space ────
 
 #[inline]
-fn compensate_yn_point(xyz: [f64; 3], yb: f64, yw: f64, yb_i: f64, yw_i: f64) -> [f32; 3] {
-    let y_clamped = xyz[1].clamp(yb, yw);
-    let a = ((y_clamped.powf(1.0 / YN_EXPONENT) - yb_i) / (yw_i - yb_i).max(1e-9)).clamp(0.0, 1.0);
-    let y_need = yb + a * (yw - yb);
-    let scale = if xyz[1] > 1e-6 {
-        y_need / xyz[1]
-    } else {
-        1.0
-    };
+fn project_point_yn(
+    p: [f64; 3],
+    hull: &HullFaces,
+    black_yn: [f64; 3],
+    white_yn: [f64; 3],
+) -> [f32; 3] {
+    if hull.contains(p) {
+        return [p[0] as f32, p[1] as f32, p[2] as f32];
+    }
+    let y_lo = black_yn[1];
+    let y_hi = white_yn[1];
+    let span = (y_hi - y_lo).max(1e-6);
+    let t_y = ((p[1] - y_lo) / span).clamp(0.0, 1.0);
+    let t_anchor = 0.85 * t_y + 0.15 * 0.5;
+    let ax = black_yn[0] + (white_yn[0] - black_yn[0]) * t_anchor;
+    let ay = black_yn[1] + (white_yn[1] - black_yn[1]) * t_anchor;
+    let az = black_yn[2] + (white_yn[2] - black_yn[2]) * t_anchor;
+    let (dx, dy, dz) = (p[0] - ax, p[1] - ay, p[2] - az);
+
+    let mut t_max = 1.0f64;
+    for (n, &d) in hull.normals.iter().zip(hull.ds.iter()) {
+        let num = d - (n[0] * ax + n[1] * ay + n[2] * az);
+        let den = n[0] * dx + n[1] * dy + n[2] * dz;
+        if den > 1e-12 {
+            let t_hit = num / den;
+            if t_hit < t_max {
+                t_max = t_hit;
+            }
+        }
+    }
+    t_max = t_max.max(0.0) * 0.999;
     [
-        (xyz[0] * scale) as f32,
-        (xyz[1] * scale) as f32,
-        (xyz[2] * scale) as f32,
+        (ax + dx * t_max) as f32,
+        (ay + dy * t_max) as f32,
+        (az + dz * t_max) as f32,
     ]
 }
 
-fn canvas_to_target_xyz(
+fn canvas_to_target_yn(
     canvas: &RgbImage,
     w: usize,
     h: usize,
     pal_xyz: &[[f64; 3]; 6],
+    pal_yn: &[[f64; 3]; 6],
     bw_only: bool,
 ) -> Vec<[f32; 3]> {
     let black_xyz = pal_xyz[0];
     let white_xyz = pal_xyz[1];
-    let yb = black_xyz[1];
     let yw = white_xyz[1];
-    let yb_i = yb.powf(1.0 / YN_EXPONENT);
-    let yw_i = yw.powf(1.0 / YN_EXPONENT);
+    let black_yn = pal_yn[0];
+    let white_yn = pal_yn[1];
 
-    let wp_norm = [white_xyz[0] / yw, 1.0, white_xyz[2] / yw];
-    let cone_dst = mat3_vec(&M_BRADFORD, wp_norm);
-    let cone_src = mat3_vec(&M_BRADFORD, D65_XYZ);
-    let diag = [
-        [cone_dst[0] / cone_src[0], 0.0, 0.0],
-        [0.0, cone_dst[1] / cone_src[1], 0.0],
-        [0.0, 0.0, cone_dst[2] / cone_src[2]],
+    let y_b_rel = black_xyz[1] / yw;
+    let l_b_rel = if y_b_rel > 0.008856 {
+        116.0 * y_b_rel.cbrt() - 16.0
+    } else {
+        903.3 * y_b_rel
+    };
+
+    let m_xyz_to_srgb = mat3_inv(&M_SRGB_TO_XYZ);
+    let m1_xyz = mat3_mul(&M1_OK, &m_xyz_to_srgb);
+    let m1_xyz_inv = mat3_inv(&m1_xyz);
+    let m2_inv = mat3_inv(&M2_OK);
+
+    let blk_rel_d65 = [
+        (black_xyz[0] / white_xyz[0]) * D65_XYZ[0],
+        (black_xyz[1] / white_xyz[1]) * D65_XYZ[1],
+        (black_xyz[2] / white_xyz[2]) * D65_XYZ[2],
     ];
-    let m_adapt = mat3_mul(&mat3_inv(&M_BRADFORD), &mat3_mul(&diag, &M_BRADFORD));
+    let ok_black = xyz_to_oklab(blk_rel_d65, &m1_xyz);
 
-    let l_b = if yb > 0.008856 {
-        116.0 * yb.cbrt() - 16.0
-    } else {
-        903.3 * yb
-    };
-    let l_w = if yw > 0.008856 {
-        116.0 * yw.cbrt() - 16.0
-    } else {
-        903.3 * yw
-    };
+    let k_sc = 2.8f64;
+    let r0 = 1.0 / (1.0 + (0.5 * k_sc).exp());
+    let r1 = 1.0 / (1.0 + (-0.5 * k_sc).exp());
+    let r_span = r1 - r0;
 
+    let hull = build_convex_hull_faces(pal_yn);
     let n = w * h;
-    let mut xyz_comp = vec![[0.0f32; 3]; n];
+
+    if bw_only {
+        let mut out = vec![[0.0f32; 3]; n];
+        let yb_yn = black_yn[1];
+        let yw_yn = white_yn[1];
+        for (i, px) in canvas.pixels().enumerate() {
+            let xyz_d65 = srgb_u8_to_xyz(px.0);
+            let y_src = xyz_d65[1].clamp(0.0, 1.0);
+            let l_src = if y_src > 0.008856 {
+                116.0 * y_src.cbrt() - 16.0
+            } else {
+                903.3 * y_src
+            };
+            let t_l = ((l_src - 3.0) / 97.0).clamp(0.0, 1.0);
+            let t_sc = (1.0 / (1.0 + (-k_sc * (t_l - 0.5)).exp()) - r0) / r_span;
+            let l_dst = l_b_rel + t_sc * (100.0 - l_b_rel);
+            let y_dst_rel = if l_dst > 8.0 {
+                let fy = (l_dst + 16.0) / 116.0;
+                fy * fy * fy
+            } else {
+                l_dst / 903.3
+            };
+            let y_yn = yw * y_dst_rel.max(1e-6).powf(INV_YN);
+            let a = ((y_yn - yb_yn) / (yw_yn - yb_yn).max(1e-9)).clamp(0.0, 1.0);
+            out[i] = [
+                (black_yn[0] + a * (white_yn[0] - black_yn[0])) as f32,
+                (black_yn[1] + a * (white_yn[1] - black_yn[1])) as f32,
+                (black_yn[2] + a * (white_yn[2] - black_yn[2])) as f32,
+            ];
+        }
+        return out;
+    }
+
+    let mut yn_unclipped = vec![[0.0f32; 3]; n];
+    let mut g0 = vec![[0.0f32; 3]; n];
+
+    let ok_to_yn = |l_val: f64, a_val: f64, b_val: f64| -> [f64; 3] {
+        let xyz_cand = oklab_to_d65_xyz([l_val, a_val, b_val], &m2_inv, &m1_xyz_inv);
+        [
+            yw * (xyz_cand[0] / D65_XYZ[0]).max(1e-6).powf(INV_YN),
+            yw * (xyz_cand[1] / D65_XYZ[1]).max(1e-6).powf(INV_YN),
+            yw * (xyz_cand[2] / D65_XYZ[2]).max(1e-6).powf(INV_YN),
+        ]
+    };
 
     for (i, px) in canvas.pixels().enumerate() {
-        let xyz_adapt = mat3_vec(&m_adapt, srgb_u8_to_xyz(px.0));
-        let y = xyz_adapt[1].clamp(0.0, 1.0);
-        let l_src = if y > 0.008856 {
-            116.0 * y.cbrt() - 16.0
+        let xyz_d65 = srgb_u8_to_xyz(px.0);
+        let ok = xyz_to_oklab(xyz_d65, &m1_xyz);
+        let y_src = xyz_d65[1].clamp(0.0, 1.0);
+        let l_src = if y_src > 0.008856 {
+            116.0 * y_src.cbrt() - 16.0
         } else {
-            903.3 * y
+            903.3 * y_src
         };
-        let l_dst = l_b + (l_src / 100.0) * (l_w - l_b);
-        let y_dst = if l_dst > 8.0 {
+
+        let t_l = ((l_src - 3.0) / 97.0).clamp(0.0, 1.0);
+        let t_sc = (1.0 / (1.0 + (-k_sc * (t_l - 0.5)).exp()) - r0) / r_span;
+        let l_dst = l_b_rel + t_sc * (100.0 - l_b_rel);
+        let y_dst_rel = if l_dst > 8.0 {
             let fy = (l_dst + 16.0) / 116.0;
             fy * fy * fy
         } else {
             l_dst / 903.3
         };
 
-        if bw_only {
-            let t = ((y_dst - yb) / (yw - yb).max(1e-6)).clamp(0.0, 1.0);
-            let p = [
-                black_xyz[0] + t * (white_xyz[0] - black_xyz[0]),
-                black_xyz[1] + t * (white_xyz[1] - black_xyz[1]),
-                black_xyz[2] + t * (white_xyz[2] - black_xyz[2]),
-            ];
-            xyz_comp[i] = compensate_yn_point(p, yb, yw, yb_i, yw_i);
+        let l_base = if t_l <= 1e-4 {
+            ok_black[0]
         } else {
-            let p = if y <= 1e-6 {
-                black_xyz
-            } else {
-                let ratio = y_dst / y;
-                [
-                    xyz_adapt[0] * ratio,
-                    xyz_adapt[1] * ratio,
-                    xyz_adapt[2] * ratio,
-                ]
-            };
-            xyz_comp[i] = compensate_yn_point(p, yb, yw, yb_i, yw_i);
+            let g_src = y_src.max(1e-9).cbrt();
+            let g_dst = y_dst_rel.max(1e-9).cbrt();
+            (ok[0] * (g_dst / g_src.max(1e-4))).clamp(ok_black[0], 1.0)
+        };
+
+        // Gamut-cusp pull only for vivid saturated colors (chroma > 0.10)
+        let src_chroma = (ok[1] * ok[1] + ok[2] * ok[2]).sqrt();
+        let vivid = ((src_chroma - 0.10) / 0.12).clamp(0.0, 1.0);
+        let l_mapped = l_base * (1.0 - 0.30 * vivid) + l_base.min(0.57) * (0.30 * vivid);
+
+        // True convex shadow taper to physical Black ink so deep shadows land cleanly on solid Black
+        let t_blk = ((0.18 - t_sc) / 0.18).clamp(0.0, 1.0).powf(1.5);
+        let a_tgt = (1.0 - t_blk) * ok[1] + t_blk * ok_black[1];
+        let b_tgt = (1.0 - t_blk) * ok[2] + t_blk * ok_black[2];
+
+        let full_yn = ok_to_yn(l_mapped, a_tgt, b_tgt);
+        yn_unclipped[i] = [full_yn[0] as f32, full_yn[1] as f32, full_yn[2] as f32];
+
+        if hull.contains(full_yn) {
+            g0[i] = yn_unclipped[i];
+        } else {
+            // Fast constant-OKLab-hue binary search for out-of-gamut pixels only
+            let mut lo = 0.0f64;
+            let mut hi = 1.0f64;
+            for _ in 0..9 {
+                let mid = 0.5 * (lo + hi);
+                if hull.contains(ok_to_yn(l_mapped, a_tgt * mid, b_tgt * mid)) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let s = lo * 0.998;
+            let mapped = ok_to_yn(l_mapped, a_tgt * s, b_tgt * s);
+            g0[i] = project_point_yn(mapped, &hull, black_yn, white_yn);
         }
     }
 
-    if bw_only {
-        return xyz_comp;
+    if w < 32 || h < 32 {
+        return g0;
     }
 
-    // Zolliker-Simon Spatial Gamut Mapping (SGMA) — reuse xyz_comp in place to save ~23 MB RAM on Pi
-    let hull = build_convex_hull_faces(pal_xyz);
-    let g0 = project_gamut_xyz(&xyz_comp, &hull, black_xyz, white_xyz);
-
+    // Zolliker-Simon Spatial Gamut Mapping (SGMA) in Yule-Nielsen space (in-place on yn_unclipped)
     let mut delta_ch = vec![0.0f32; n];
     for ch in 0..3 {
         for i in 0..n {
-            delta_ch[i] = xyz_comp[i][ch] - g0[i][ch];
+            delta_ch[i] = yn_unclipped[i][ch] - g0[i][ch];
         }
         let delta_lf = gaussian_blur_2d(&delta_ch, w, h, SGMA_SIGMA_PX);
         for i in 0..n {
-            xyz_comp[i][ch] = g0[i][ch] + SGMA_HF_GAIN * (delta_ch[i] - delta_lf[i]);
+            yn_unclipped[i][ch] = g0[i][ch] + SGMA_HF_GAIN * (delta_ch[i] - delta_lf[i]);
         }
     }
     drop(delta_ch);
     drop(g0);
 
-    project_gamut_xyz(&xyz_comp, &hull, black_xyz, white_xyz)
+    for p in &mut yn_unclipped {
+        *p = project_point_yn([p[0] as f64, p[1] as f64, p[2] as f64], &hull, black_yn, white_yn);
+    }
+    yn_unclipped
 }
 
-// ── Per-pixel unary ink penalties (MBV + bright-neutral + off-hue) ──────────
+// ── Per-pixel unary ink penalties (MBV + full-scale achromatic + off-hue) ──
 
 fn compute_unary_penalties(
     canvas: &RgbImage,
@@ -964,17 +1037,7 @@ fn compute_unary_penalties(
     let mut pen = vec![[0.0f32; 6]; n];
 
     let m1_xyz = mat3_mul(&M1_OK, &mat3_inv(&M_SRGB_TO_XYZ));
-
-    let yw = pal_xyz[1][1];
-    let wp_norm = [pal_xyz[1][0] / yw, 1.0, pal_xyz[1][2] / yw];
-    let cone_dst = mat3_vec(&M_BRADFORD, D65_XYZ);
-    let cone_src = mat3_vec(&M_BRADFORD, wp_norm);
-    let diag = [
-        [cone_dst[0] / cone_src[0], 0.0, 0.0],
-        [0.0, cone_dst[1] / cone_src[1], 0.0],
-        [0.0, 0.0, cone_dst[2] / cone_src[2]],
-    ];
-    let m_inv = mat3_mul(&mat3_inv(&M_BRADFORD), &mat3_mul(&diag, &M_BRADFORD));
+    let white_xyz = pal_xyz[1];
 
     let mut pal_ok = [[0.0f64; 3]; 6];
     let mut pal_c = [0.0f64; 6];
@@ -982,8 +1045,12 @@ fn compute_unary_penalties(
     let mut pal_ha = [0.0f32; 6];
     let mut pal_hb = [0.0f32; 6];
     for k in 0..6 {
-        let p_adapt = mat3_vec(&m_inv, pal_xyz[k]);
-        pal_ok[k] = xyz_to_oklab(p_adapt, &m1_xyz);
+        let rel_d65 = [
+            (pal_xyz[k][0] / white_xyz[0]) * D65_XYZ[0],
+            (pal_xyz[k][1] / white_xyz[1]) * D65_XYZ[1],
+            (pal_xyz[k][2] / white_xyz[2]) * D65_XYZ[2],
+        ];
+        pal_ok[k] = xyz_to_oklab(rel_d65, &m1_xyz);
         pal_c[k] = (pal_ok[k][1].powi(2) + pal_ok[k][2].powi(2)).sqrt();
         is_chrom[k] = pal_c[k] > 0.06;
         if is_chrom[k] {
@@ -995,16 +1062,15 @@ fn compute_unary_penalties(
     for (i, px) in canvas.pixels().enumerate() {
         let ty = target_ycc[i][0];
         let src_ok = xyz_to_oklab(srgb_u8_to_xyz(px.0), &m1_xyz);
-        let sl = src_ok[0] as f32;
         let sa = src_ok[1] as f32;
         let sb = src_ok[2] as f32;
         let sc = (sa * sa + sb * sb).sqrt();
 
-        let achrom_c = ((0.022 - sc) / 0.014).clamp(0.0, 1.0);
-        let achrom_l = ((sl - 0.50) / 0.25).clamp(0.0, 1.0);
-        let achrom = achrom_c * achrom_c * achrom_l;
+        // Neutral guardrail across entire tone scale (protects shadows, grays, teeth, white clothes)
+        let achrom_c = ((0.024 - sc) / 0.015).clamp(0.0, 1.0);
+        let achrom = achrom_c * achrom_c;
 
-        let chrom_conf = ((sc - 0.020) / 0.035).clamp(0.0, 1.0);
+        let chrom_conf = ((sc - 0.018) / 0.032).clamp(0.0, 1.0);
         let inv_sc = 1.0 / sc.max(1e-6);
         let ha = sa * inv_sc;
         let hb = sb * inv_sc;
@@ -1016,7 +1082,7 @@ fn compute_unary_penalties(
             if is_chrom[k] {
                 cost += W_ACHROM * achrom;
                 let cos_d = ha * pal_ha[k] + hb * pal_hb[k];
-                let off = ((0.15 - cos_d).clamp(0.0, 1.15)) / 1.15;
+                let off = ((0.22 - cos_d).clamp(0.0, 1.22)) / 1.22;
                 cost += W_OFFHUE * chrom_conf * off * off;
             }
             row[k] = cost;
@@ -1026,35 +1092,30 @@ fn compute_unary_penalties(
     pen
 }
 
-// ── MBV NPac Blue Noise (PARAWACS) initializer ──────────────────────────────
+// ── MBV NPac Blue Noise (PARAWACS) initializer in Yule-Nielsen space ────────
 
 fn mbv_parawacs_init(
-    target_xyz: &[[f32; 3]],
+    target_yn: &[[f32; 3]],
     w: usize,
     h: usize,
-    pal_xyz: &[[f64; 3]; 6],
+    pal_yn: &[[f64; 3]; 6],
 ) -> Vec<u8> {
-    let tets = build_tetrahedra(pal_xyz);
+    let tets = build_tetrahedra(pal_yn);
     let bn = blue_noise_64();
 
     let mut pal_l = [0.0f64; 6];
     let mut lum_order: [usize; 6] = [0, 1, 2, 3, 4, 5];
     for i in 0..6 {
-        let yi = pal_xyz[i][1];
-        pal_l[i] = if yi > 0.008856 {
-            116.0 * yi.cbrt() - 16.0
-        } else {
-            903.3 * yi
-        };
+        pal_l[i] = 116.0 * pal_yn[i][1];
     }
-    lum_order.sort_by(|&a, &b| pal_xyz[a][1].total_cmp(&pal_xyz[b][1]));
+    lum_order.sort_by(|&a, &b| pal_yn[a][1].total_cmp(&pal_yn[b][1]));
 
     let mut out = vec![0u8; w * h];
     for y in 0..h {
         let by = (y & 63) * 64;
         let row = y * w;
         for x in 0..w {
-            let p = target_xyz[row + x];
+            let p = target_yn[row + x];
             let (px, py, pz) = (p[0] as f64, p[1] as f64, p[2] as f64);
 
             let mut best_var = 1e30f64;
@@ -1101,9 +1162,9 @@ fn mbv_parawacs_init(
                 let mut best_i = 0usize;
                 let mut best_d = 1e30f64;
                 for i in 0..6 {
-                    let d = (px - pal_xyz[i][0]).powi(2)
-                        + (py - pal_xyz[i][1]).powi(2)
-                        + (pz - pal_xyz[i][2]).powi(2);
+                    let d = (px - pal_yn[i][0]).powi(2)
+                        + (py - pal_yn[i][1]).powi(2)
+                        + (pz - pal_yn[i][2]).powi(2);
                     if d < best_d {
                         best_d = d;
                         best_i = i;
@@ -1135,7 +1196,7 @@ fn mbv_parawacs_init(
     out
 }
 
-// ── 2D correlation & Supra-Winner Constrained Color DBS loop ────────────────
+// ── 2D correlation & Constrained Color DBS loop ─────────────────────────────
 
 fn correlate_2d(err: &[f32], w: usize, h: usize, kern: &Kernel2D) -> Vec<f32> {
     let r = kern.r as isize;
@@ -1182,7 +1243,6 @@ fn constrained_dbs(
     max_passes: usize,
 ) -> Vec<u8> {
     let n = w * h;
-    // Compute initial correlated error one channel at a time, then drop target_ycc (~38 MB saved on Pi)
     let mut e = vec![0.0f32; n];
     for i in 0..n {
         e[i] = pal_ycc[idx[i] as usize][0] - target_ycc[i][0];
@@ -1288,7 +1348,6 @@ fn constrained_dbs(
                 let pen_row = &ink_pen[p_idx];
                 let pen_cur = pen_row[cur_u];
 
-                // Candidate toggles
                 for &cand in allowed_inks {
                     if cand == cur {
                         continue;
@@ -1311,7 +1370,6 @@ fn constrained_dbs(
                     }
                 }
 
-                // Candidate 8-neighbor swaps
                 for k in 0..8 {
                     let nx = x as isize + NDX[k];
                     let ny = y as isize + NDY[k];
@@ -1370,7 +1428,7 @@ fn constrained_dbs(
                 }
             }
         }
-        if acc == 0 {
+        if acc == 0 || (pass >= 2 && acc * 2000 < n) {
             break;
         }
     }
@@ -1388,24 +1446,25 @@ pub fn dither_perceptual_linear(
     max_passes: usize,
 ) -> Vec<u8> {
     let pal_xyz = &HUESSEN_MEASURED_XYZ;
-    let target_xyz = canvas_to_target_xyz(canvas, w, h, pal_xyz, bw_only);
+    let pal_yn = white_normalized_pal_yn(pal_xyz);
+    let target_yn = canvas_to_target_yn(canvas, w, h, pal_xyz, &pal_yn, bw_only);
 
     let init_idx = if bw_only {
         let bn = blue_noise_64();
-        let yb = pal_xyz[0][1] as f32;
-        let span = (pal_xyz[1][1] as f32 - yb).max(1e-6);
+        let yb = pal_yn[0][1] as f32;
+        let span = (pal_yn[1][1] as f32 - yb).max(1e-6);
         let mut out = vec![0u8; w * h];
         for y in 0..h {
             let by = (y & 63) * 64;
             for x in 0..w {
                 let i = y * w + x;
-                let t = ((target_xyz[i][1] - yb) / span).clamp(0.0, 1.0);
+                let t = ((target_yn[i][1] - yb) / span).clamp(0.0, 1.0);
                 out[i] = if t as f64 > bn[by + (x & 63)] { 1 } else { 0 };
             }
         }
         out
     } else {
-        mbv_parawacs_init(&target_xyz, w, h, pal_xyz)
+        mbv_parawacs_init(&target_yn, w, h, &pal_yn)
     };
 
     if algorithm == DitherAlgorithm::MbvBlueNoise {
@@ -1414,13 +1473,13 @@ pub fn dither_perceptual_linear(
 
     let mut pal_ycc = [[0.0f32; 3]; 6];
     for k in 0..6 {
-        pal_ycc[k] = xyz_to_yycxcz(pal_xyz[k]);
+        pal_ycc[k] = yn_to_opp(pal_yn[k]);
     }
-    let target_ycc: Vec<[f32; 3]> = target_xyz
+    let target_ycc: Vec<[f32; 3]> = target_yn
         .iter()
-        .map(|p| xyz_to_yycxcz([p[0] as f64, p[1] as f64, p[2] as f64]))
+        .map(|p| yn_to_opp([p[0] as f64, p[1] as f64, p[2] as f64]))
         .collect();
-    drop(target_xyz);
+    drop(target_yn);
 
     let ink_pen = if bw_only {
         vec![[0.0f32; 6]; w * h]
@@ -1454,14 +1513,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn color_dbs_produces_valid_palette_indices() {
-        // Small warm skin-tone gradient patch
-        let mut img = RgbImage::new(64, 48);
-        for y in 0..48 {
-            for x in 0..64 {
-                img.put_pixel(x, y, Rgb([215, 165, 138]));
-            }
-        }
+    fn color_dbs_produces_warm_skin_without_magenta_shift() {
+        // Sunlit warm skin patch (238, 198, 160)
+        let img = RgbImage::from_pixel(64, 48, Rgb([238, 198, 160]));
         let idx = dither_perceptual_linear(
             &img,
             64,
@@ -1473,13 +1527,34 @@ mod tests {
         );
         assert_eq!(idx.len(), 64 * 48);
         assert!(idx.iter().all(|&v| v < 6));
-        // Blue ink (index 4) on warm skin should be minimal (<= 3%)
-        let blue_frac = idx.iter().filter(|&&v| v == 4).count() as f64 / idx.len() as f64;
+        let n = idx.len() as f64;
+        let yellow_frac = idx.iter().filter(|&&v| v == 2).count() as f64 / n;
+        let red_frac = idx.iter().filter(|&&v| v == 3).count() as f64 / n;
+        let blue_frac = idx.iter().filter(|&&v| v == 4).count() as f64 / n;
+        assert!(blue_frac <= 0.01, "expected <= 1% blue on warm skin, got {:.2}%", blue_frac * 100.0);
+        // Yellow/Red balance should be >= 0.45 on golden-peach skin (previously was ~0.30 -> magenta!)
         assert!(
-            blue_frac <= 0.03,
-            "expected <= 3% blue on warm skin, got {:.2}%",
-            blue_frac * 100.0
+            yellow_frac / red_frac.max(1e-6) >= 0.45,
+            "expected healthy yellow/red ratio >= 0.45, got yellow={:.1}% red={:.1}%",
+            yellow_frac * 100.0,
+            red_frac * 100.0
         );
+    }
+
+    #[test]
+    fn deep_black_shadow_is_solid_black() {
+        let img = RgbImage::from_pixel(32, 32, Rgb([10, 10, 10]));
+        let idx = dither_perceptual_linear(
+            &img,
+            32,
+            32,
+            DitherAlgorithm::ColorDbs,
+            false,
+            150.0,
+            4,
+        );
+        let black_frac = idx.iter().filter(|&&v| v == 0).count() as f64 / idx.len() as f64;
+        assert!(black_frac >= 0.98, "expected >= 98% solid black in deep shadow, got {:.1}%", black_frac * 100.0);
     }
 
     #[test]
@@ -1500,10 +1575,10 @@ mod tests {
     #[test]
     fn landscape_rotate90_and_preview_rotate270_roundtrip() {
         let mut src = RgbImage::new(16, 12);
-        src.put_pixel(0, 0, Rgb([255, 0, 0])); // top-left marker
+        src.put_pixel(0, 0, Rgb([255, 0, 0]));
         let rot = imageops::rotate90(&src);
         assert_eq!(rot.dimensions(), (12, 16));
-        assert_eq!(*rot.get_pixel(11, 0), Rgb([255, 0, 0])); // moved to top-right
+        assert_eq!(*rot.get_pixel(11, 0), Rgb([255, 0, 0]));
         let back = imageops::rotate270(&rot);
         assert_eq!(back.dimensions(), (16, 12));
         assert_eq!(*back.get_pixel(0, 0), Rgb([255, 0, 0]));

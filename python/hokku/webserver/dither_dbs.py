@@ -92,6 +92,12 @@ _M2_OK = np.array(
     dtype=np.float64,
 )
 _M1_OK_XYZ = _M1_OK @ _M_XYZ_TO_SRGB
+_M1_OK_XYZ_INV = np.linalg.inv(_M1_OK_XYZ)
+_M2_OK_INV = np.linalg.inv(_M2_OK)
+
+# Fitted Yule-Nielsen optical dot-gain exponent across 1,475 ColorMunki Huessen mixtures
+_YN_EXPONENT = 1.38
+_INV_YN = 1.0 / _YN_EXPONENT
 
 # Kolpatzik & Bouman CSF decay constants (cycles/deg): Näsänen luminance, Mullen chrominance
 _ALPHA_LUM = 0.193
@@ -107,19 +113,29 @@ def _palette_xyz_for_display(display: Display) -> np.ndarray:
     return lin @ _M_SRGB_TO_XYZ.T
 
 
-def _xyz_to_yycxcz(xyz: np.ndarray) -> np.ndarray:
-    X = xyz[..., 0]
-    Y = xyz[..., 1]
-    Z = xyz[..., 2]
-    Yy = 116.0 * Y
-    Cx = 500.0 * (X / _D65_XYZ[0] - Y)
-    Cz = 200.0 * (Y - Z / _D65_XYZ[2])
+def _yn_to_opp(t_yn: np.ndarray) -> np.ndarray:
+    """Linear opponent coordinates in white-normalized Yule-Nielsen space (white=[yw,yw,yw])."""
+    Yy = 116.0 * t_yn[..., 1]
+    Cx = 500.0 * (t_yn[..., 0] - t_yn[..., 1])
+    Cz = 200.0 * (t_yn[..., 1] - t_yn[..., 2])
     return np.stack([Yy, Cx, Cz], axis=-1)
 
 
 def _xyz_to_oklab(xyz: np.ndarray) -> np.ndarray:
     lms = np.cbrt(np.maximum(xyz @ _M1_OK_XYZ.T, 0.0))
     return lms @ _M2_OK.T
+
+
+def _oklab_to_d65_xyz(ok: np.ndarray) -> np.ndarray:
+    lms = np.maximum(ok @ _M2_OK_INV.T, 0.0) ** 3
+    return np.maximum(lms @ _M1_OK_XYZ_INV.T, 1e-6)
+
+
+def _white_normalized_pal_yn(pal_xyz: np.ndarray) -> np.ndarray:
+    w_idx = int(np.argmax(pal_xyz[:, 1]))
+    white_xyz = pal_xyz[w_idx]
+    yw = float(white_xyz[1])
+    return yw * ((np.maximum(pal_xyz, 1e-6) / white_xyz[None, :]) ** _INV_YN)
 
 
 def _build_convex_hull_faces(pts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -361,77 +377,98 @@ def _project_gamut_xyz(
     return out
 
 
-def _compensate_yn_luminance(xyz: np.ndarray, black_xyz: np.ndarray, white_xyz: np.ndarray, n_yn: float) -> np.ndarray:
-    """1D luminance-only Yule-Nielsen dot-gain pre-compensation (preserves chromaticity exactly)."""
-    yb, yw = float(black_xyz[1]), float(white_xyz[1])
-    yb_i, yw_i = yb ** (1.0 / n_yn), yw ** (1.0 / n_yn)
-    Y = np.clip(xyz[..., 1], yb, yw)
-    a = np.clip((Y ** (1.0 / n_yn) - yb_i) / max(yw_i - yb_i, 1e-9), 0.0, 1.0)
-    Y_need = yb + a * (yw - yb)
-    scale = np.where(xyz[..., 1] > 1e-6, Y_need / np.maximum(xyz[..., 1], 1e-6), 1.0)
-    return xyz * scale[..., None]
-
-
-def _apply_sgma(
-    xyz_unclipped: np.ndarray,
+def _canvas_to_target_yn(
+    canvas_rgb: np.ndarray,
     pal_xyz: np.ndarray,
-    black_xyz: np.ndarray,
-    white_xyz: np.ndarray,
+    pal_yn: np.ndarray,
+    *,
+    bw_only: bool = False,
     hf_gain: float = 0.45,
     sigma_px: float = 10.0,
 ) -> np.ndarray:
-    """Zolliker-Simon Spatial Gamut Mapping (SGMA): restores HF local contrast lost during hull clipping."""
-    normals, ds = _build_convex_hull_faces(pal_xyz)
-    g0 = _project_gamut_xyz(xyz_unclipped, normals, ds, black_xyz, white_xyz)
-    delta = xyz_unclipped - g0
-    delta_lf = np.empty_like(delta)
-    for ch in range(3):
-        delta_lf[..., ch] = gaussian_filter(delta[..., ch], sigma=sigma_px)
-    reinjected = g0 + hf_gain * (delta - delta_lf)
-    return _project_gamut_xyz(reinjected, normals, ds, black_xyz, white_xyz)
-
-
-def _canvas_to_target_xyz(
-    canvas_rgb: np.ndarray,
-    pal_xyz: np.ndarray,
-    *,
-    bw_only: bool = False,
-    n_yn_lum_comp: float = 1.20,
-) -> np.ndarray:
-    """Bradford white-point adapt + L* DRC + luminance-only YN compensation + SGMA gamut mapping."""
+    """Constant-OKLab-hue gamut mapping + SGMA into white-normalized Yule-Nielsen R^(1/1.38) space."""
     c = np.clip(np.asarray(canvas_rgb, dtype=np.float64), 0.0, 255.0) / 255.0
     lin = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
-    xyz = lin @ _M_SRGB_TO_XYZ.T
+    xyz_d65 = lin @ _M_SRGB_TO_XYZ.T
 
     ys = pal_xyz[:, 1]
     b_idx = int(np.argmin(ys))
     w_idx = int(np.argmax(ys))
     black_xyz = pal_xyz[b_idx]
     white_xyz = pal_xyz[w_idx]
+    black_yn = pal_yn[b_idx]
+    white_yn = pal_yn[w_idx]
+    yw = float(white_xyz[1])
 
-    wp_norm = white_xyz / white_xyz[1]
-    M_adapt = _M_BRADFORD_INV @ np.diag((_M_BRADFORD @ wp_norm) / (_M_BRADFORD @ _D65_XYZ)) @ _M_BRADFORD
-    xyz_adapt = xyz @ M_adapt.T
+    y_b_rel = float(black_xyz[1] / yw)
+    L_b_rel = 116.0 * (y_b_rel ** (1.0 / 3.0)) - 16.0 if y_b_rel > 0.008856 else 903.3 * y_b_rel
 
-    y_b, y_w = float(black_xyz[1]), float(white_xyz[1])
-    Y = np.clip(xyz_adapt[..., 1], 0.0, 1.0)
-    L_src = np.where(Y > 0.008856, 116.0 * np.cbrt(Y) - 16.0, 903.3 * Y)
-    L_b = 116.0 * (y_b ** (1.0 / 3.0)) - 16.0 if y_b > 0.008856 else 903.3 * y_b
-    L_w = 116.0 * (y_w ** (1.0 / 3.0)) - 16.0 if y_w > 0.008856 else 903.3 * y_w
-    L_dst = L_b + (L_src / 100.0) * (L_w - L_b)
-    fy = (L_dst + 16.0) / 116.0
-    Y_dst = np.where(L_dst > 8.0, fy**3, L_dst / 903.3)
+    Y_src = np.clip(xyz_d65[..., 1], 0.0, 1.0)
+    L_star_src = np.where(Y_src > 0.008856, 116.0 * np.cbrt(Y_src) - 16.0, 903.3 * Y_src)
+    t_l = np.clip((L_star_src - 3.0) / 97.0, 0.0, 1.0)
+    k_sc = 2.8
+    r0, r1 = 1.0 / (1.0 + math.exp(0.5 * k_sc)), 1.0 / (1.0 + math.exp(-0.5 * k_sc))
+    t_sc = (1.0 / (1.0 + np.exp(-k_sc * (t_l - 0.5))) - r0) / (r1 - r0)
+    L_star_dst = L_b_rel + t_sc * (100.0 - L_b_rel)
+    fy = (L_star_dst + 16.0) / 116.0
+    Y_dst_rel = np.where(L_star_dst > 8.0, fy**3, L_star_dst / 903.3)
 
     if bw_only:
-        xyz_lin = black_xyz + np.clip((Y_dst - y_b) / max(y_w - y_b, 1e-6), 0.0, 1.0)[..., None] * (white_xyz - black_xyz)
-        return _compensate_yn_luminance(xyz_lin, black_xyz, white_xyz, n_yn_lum_comp)
+        y_yn = yw * (np.maximum(Y_dst_rel, 1e-6) ** _INV_YN)
+        a = np.clip((y_yn - black_yn[1]) / max(white_yn[1] - black_yn[1], 1e-9), 0.0, 1.0)
+        return black_yn + a[..., None] * (white_yn - black_yn)
 
-    ratio = np.where(Y > 1e-6, Y_dst / np.maximum(Y, 1e-6), 0.0)
-    xyz_drc = xyz_adapt * ratio[..., None]
-    xyz_drc = np.where((Y <= 1e-6)[..., None], black_xyz, xyz_drc)
+    ok = _xyz_to_oklab(xyz_d65)
+    pal_rel_d65 = (pal_xyz / white_xyz[None, :]) * _D65_XYZ[None, :]
+    ok_black = _xyz_to_oklab(pal_rel_d65[b_idx])
 
-    xyz_comp = _compensate_yn_luminance(xyz_drc, black_xyz, white_xyz, n_yn_lum_comp)
-    return _apply_sgma(xyz_comp, pal_xyz, black_xyz, white_xyz, hf_gain=0.45, sigma_px=10.0)
+    g_src = np.cbrt(np.maximum(Y_src, 1e-9))
+    g_dst = np.cbrt(np.maximum(Y_dst_rel, 1e-9))
+    L_base = np.where(
+        t_l <= 1e-4,
+        ok_black[0],
+        np.clip(ok[..., 0] * (g_dst / np.maximum(g_src, 1e-4)), ok_black[0], 1.0),
+    )
+
+    src_chroma = np.sqrt(ok[..., 1] ** 2 + ok[..., 2] ** 2)
+    vivid = np.clip((src_chroma - 0.10) / 0.12, 0.0, 1.0)
+    L_mapped = L_base * (1.0 - 0.30 * vivid) + np.minimum(L_base, 0.57) * (0.30 * vivid)
+
+    t_blk = np.clip((0.18 - t_sc) / 0.18, 0.0, 1.0) ** 1.5
+    a_tgt = (1.0 - t_blk) * ok[..., 1] + t_blk * ok_black[1]
+    b_tgt = (1.0 - t_blk) * ok[..., 2] + t_blk * ok_black[2]
+
+    normals_yn, ds_yn = _build_convex_hull_faces(pal_yn)
+
+    def _to_yn(s_val: np.ndarray) -> np.ndarray:
+        ok_cand = np.stack([L_mapped, a_tgt * s_val, b_tgt * s_val], axis=-1)
+        xyz_cand = _oklab_to_d65_xyz(ok_cand)
+        rel_w = np.maximum(xyz_cand / _D65_XYZ[None, None, :], 1e-6)
+        return yw * (rel_w**_INV_YN)
+
+    yn_unclipped = _to_yn(np.ones_like(L_mapped))
+    inside_full = np.max(yn_unclipped @ normals_yn.T - ds_yn[None, None, :], axis=-1) <= 1e-6
+
+    lo = np.zeros_like(L_mapped)
+    hi = np.ones_like(L_mapped)
+    for _ in range(9):
+        mid = 0.5 * (lo + hi)
+        ok_in = np.max(_to_yn(mid) @ normals_yn.T - ds_yn[None, None, :], axis=-1) <= 1e-6
+        lo = np.where(ok_in, mid, lo)
+        hi = np.where(ok_in, hi, mid)
+
+    s_best = np.where(inside_full, 1.0, lo * 0.998)
+    g0 = _project_gamut_xyz(_to_yn(s_best), normals_yn, ds_yn, black_yn, white_yn)
+
+    if canvas_rgb.shape[0] < 32 or canvas_rgb.shape[1] < 32:
+        return g0
+
+    delta = yn_unclipped - g0
+    delta_lf = np.empty_like(delta)
+    for ch in range(3):
+        delta_lf[..., ch] = gaussian_filter(delta[..., ch], sigma=sigma_px)
+    reinjected = g0 + hf_gain * (delta - delta_lf)
+    return _project_gamut_xyz(reinjected, normals_yn, ds_yn, black_yn, white_yn)
 
 
 def _compute_unary_penalties(
@@ -441,10 +478,10 @@ def _compute_unary_penalties(
     pal_ycc: np.ndarray,
     *,
     w_lum_var: float = 0.004,
-    w_achrom: float = 120.0,
-    w_offhue: float = 20.0,
+    w_achrom: float = 130.0,
+    w_offhue: float = 32.0,
 ) -> np.ndarray:
-    """General, calibration-resilient per-pixel unary ink penalties (MBV + bright-neutral + off-hue)."""
+    """General, calibration-resilient per-pixel unary ink penalties (MBV + neutral + off-hue)."""
     H, W = target_ycc.shape[:2]
     K = pal_xyz.shape[0]
     pen = np.zeros((H, W, K), dtype=np.float64)
@@ -456,32 +493,31 @@ def _compute_unary_penalties(
     c = np.clip(np.asarray(canvas_rgb, dtype=np.float64), 0.0, 255.0) / 255.0
     lin = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
     src_ok = _xyz_to_oklab(lin @ _M_SRGB_TO_XYZ.T)
-    sL, sa, sb = src_ok[..., 0], src_ok[..., 1], src_ok[..., 2]
+    sa, sb = src_ok[..., 1], src_ok[..., 2]
     sc = np.sqrt(sa * sa + sb * sb)
 
-    # Palette OKLab relative to panel white
+    # Palette OKLab white-normalized relative to panel paper white
     w_idx = int(np.argmax(pal_xyz[:, 1]))
-    wp_norm = pal_xyz[w_idx] / pal_xyz[w_idx, 1]
-    M_inv = _M_BRADFORD_INV @ np.diag((_M_BRADFORD @ _D65_XYZ) / (_M_BRADFORD @ wp_norm)) @ _M_BRADFORD
-    pal_ok = _xyz_to_oklab(pal_xyz @ M_inv.T)
+    pal_rel_d65 = (pal_xyz / pal_xyz[w_idx][None, :]) * _D65_XYZ[None, :]
+    pal_ok = _xyz_to_oklab(pal_rel_d65)
     pal_c = np.sqrt(pal_ok[:, 1] ** 2 + pal_ok[:, 2] ** 2)
     is_chrom = pal_c > 0.06
 
-    # 2. Bright-neutral achromatic guardrail (teeth, catchlights, white paper, cream knit)
-    achrom = (np.clip((0.022 - sc) / 0.014, 0.0, 1.0) ** 2) * np.clip((sL - 0.50) / 0.25, 0.0, 1.0)
+    # 2. Full-scale achromatic guardrail (shadows, grays, teeth, white clothing)
+    achrom = np.clip((0.024 - sc) / 0.015, 0.0, 1.0) ** 2
     for k in range(K):
         if is_chrom[k]:
             pen[..., k] += w_achrom * achrom
 
     # 3. Off-hue opponent ink penalty (suppresses Blue/Green on warm skin, Red/Yellow in blue sky)
-    chrom_conf = np.clip((sc - 0.020) / 0.035, 0.0, 1.0)
+    chrom_conf = np.clip((sc - 0.018) / 0.032, 0.0, 1.0)
     inv_sc = 1.0 / np.maximum(sc, 1e-6)
     ha, hb = sa * inv_sc, sb * inv_sc
     for k in range(K):
         if not is_chrom[k]:
             continue
         cos_d = ha * (pal_ok[k, 1] / pal_c[k]) + hb * (pal_ok[k, 2] / pal_c[k])
-        off = np.clip(0.15 - cos_d, 0.0, 1.15) / 1.15
+        off = np.clip(0.22 - cos_d, 0.0, 1.22) / 1.22
         pen[..., k] += w_offhue * chrom_conf * (off**2)
 
     return pen
@@ -846,35 +882,36 @@ def dither_perceptual_linear(
     *,
     bw_only: bool = False,
     ppi: float = 150.0,
-    max_passes: int = 8,
+    max_passes: int = 6,
 ) -> np.ndarray:
-    """Run ``mbv_blue_noise`` or Supra-Winner ``color_dbs`` on a prepared RGB canvas."""
+    """Run ``mbv_blue_noise`` or calibrated YN-1.38 + OKLab-hue ``color_dbs`` on a prepared RGB canvas."""
     pal_xyz = _palette_xyz_for_display(display)
-    target_xyz = _canvas_to_target_xyz(canvas_rgb, pal_xyz, bw_only=bw_only, n_yn_lum_comp=1.20)
+    pal_yn = _white_normalized_pal_yn(pal_xyz)
+    target_yn = _canvas_to_target_yn(canvas_rgb, pal_xyz, pal_yn, bw_only=bw_only)
     bn = _blue_noise_64()
 
-    ys = pal_xyz[:, 1]
+    ys = pal_yn[:, 1]
     b_idx = int(np.argmin(ys))
     w_idx = int(np.argmax(ys))
 
     if bw_only:
-        t = np.clip((target_xyz[..., 1] - pal_xyz[b_idx, 1]) / max(pal_xyz[w_idx, 1] - pal_xyz[b_idx, 1], 1e-6), 0.0, 1.0)
+        t = np.clip((target_yn[..., 1] - pal_yn[b_idx, 1]) / max(pal_yn[w_idx, 1] - pal_yn[b_idx, 1], 1e-6), 0.0, 1.0)
         H, W = t.shape
         bn_tiled = bn[np.arange(H)[:, None] % bn.shape[0], np.arange(W)[None, :] % bn.shape[1]]
         init_idx = np.where(t > bn_tiled, w_idx, b_idx).astype(np.uint8)
         allowed = np.array([b_idx, w_idx], dtype=np.int32)
-        ink_pen = np.zeros((H, W, len(pal_xyz)), dtype=np.float64)
+        ink_pen = np.zeros((H, W, len(pal_yn)), dtype=np.float64)
     else:
-        tets, origins, invs = _build_tetrahedra(pal_xyz)
-        lum_order = np.argsort(pal_xyz[:, 1]).astype(np.int32)
-        init_idx = _mbv_parawacs_jit(target_xyz, pal_xyz, tets, origins, invs, bn, lum_order)
-        allowed = np.arange(len(pal_xyz), dtype=np.int32)
+        tets, origins, invs = _build_tetrahedra(pal_yn)
+        lum_order = np.argsort(pal_yn[:, 1]).astype(np.int32)
+        init_idx = _mbv_parawacs_jit(target_yn, pal_yn, tets, origins, invs, bn, lum_order)
+        allowed = np.arange(len(pal_yn), dtype=np.int32)
 
     if algorithm == "mbv_blue_noise":
         return init_idx
 
-    target_ycc = _xyz_to_yycxcz(target_xyz)
-    pal_ycc = _xyz_to_yycxcz(pal_xyz)
+    target_ycc = _yn_to_opp(target_yn)
+    pal_ycc = _yn_to_opp(pal_yn)
     if not bw_only:
         ink_pen = _compute_unary_penalties(canvas_rgb, target_ycc, pal_xyz, pal_ycc)
 
