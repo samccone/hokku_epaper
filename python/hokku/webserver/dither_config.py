@@ -7,7 +7,7 @@ import json
 from dataclasses import asdict, dataclass
 from typing import Literal
 
-AlgorithmName = Literal["floyd_steinberg", "atkinson", "stucki", "noop"]
+AlgorithmName = Literal["floyd_steinberg", "atkinson", "stucki", "color_dbs", "mbv_blue_noise", "noop"]
 LutName = Literal[
     "euclidean",
     "euclidean_weighted",

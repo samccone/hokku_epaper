@@ -204,6 +204,15 @@ class NumbaStreamingDither(AbstractDither):
         ``dither_with_prep`` instead.
         """
         _validate(cfg)
+        if cfg.algorithm in ("color_dbs", "mbv_blue_noise"):
+            from hokku.webserver.dither_dbs import dither_perceptual_linear
+
+            return dither_perceptual_linear(
+                np.asarray(canvas),
+                self._display,
+                cfg.algorithm,
+                bw_only=(cfg.lut_name == "bw"),
+            )
         lut, scale = lut_and_scale_for_dither_config(cfg, self._display)
         if cfg.algorithm == "noop":
             return noop_dither(canvas, lut, scale, cfg.serpentine)
@@ -257,6 +266,15 @@ class NumbaStreamingDither(AbstractDither):
         float32 plus the rolling window.  GIL is released during each JIT call.
         """
         _validate(cfg)
+        if cfg.algorithm in ("color_dbs", "mbv_blue_noise"):
+            from hokku.webserver.dither_dbs import dither_perceptual_linear
+
+            return dither_perceptual_linear(
+                np.asarray(canvas),
+                self._display,
+                cfg.algorithm,
+                bw_only=(cfg.lut_name == "bw"),
+            )
         lut, scale = lut_and_scale_for_dither_config(cfg, self._display)
         if cfg.algorithm == "noop":
             return noop_dither(canvas, lut, scale, cfg.serpentine)

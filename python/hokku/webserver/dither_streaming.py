@@ -658,6 +658,15 @@ class StreamingDither(AbstractDither):
 
     def dither(self, canvas: CanvasLike, cfg: DitherConfig) -> UInt8Array:
         _validate(cfg)
+        if cfg.algorithm in ("color_dbs", "mbv_blue_noise"):
+            from hokku.webserver.dither_dbs import dither_perceptual_linear
+
+            return dither_perceptual_linear(
+                np.asarray(canvas),
+                self._display,
+                cfg.algorithm,
+                bw_only=(cfg.lut_name == "bw"),
+            )
         lut, scale = lut_and_scale_for_dither_config(cfg, self._display)
         if cfg.algorithm == "noop":
             return noop_dither(canvas, lut, scale, cfg.serpentine)
@@ -678,6 +687,15 @@ class StreamingDither(AbstractDither):
         stripe_h: int = _DEFAULT_STRIPE_H,
     ) -> UInt8Array:
         _validate(cfg)
+        if cfg.algorithm in ("color_dbs", "mbv_blue_noise"):
+            from hokku.webserver.dither_dbs import dither_perceptual_linear
+
+            return dither_perceptual_linear(
+                np.asarray(canvas),
+                self._display,
+                cfg.algorithm,
+                bw_only=(cfg.lut_name == "bw"),
+            )
         lut, scale = lut_and_scale_for_dither_config(cfg, self._display)
         if cfg.algorithm == "noop":
             return noop_dither(canvas, lut, scale, cfg.serpentine)
@@ -793,7 +811,7 @@ _run_streaming = StreamingDither._diffuse  # backward-compat alias
 
 
 def _validate(cfg: DitherConfig) -> None:
-    if cfg.algorithm not in _KERNEL_FOR and cfg.algorithm != "noop":
+    if cfg.algorithm not in _KERNEL_FOR and cfg.algorithm not in ("noop", "color_dbs", "mbv_blue_noise"):
         raise ValueError(f"Unknown algorithm: {cfg.algorithm!r}")
     # Read the accepted names off the Literal rather than repeating them: a LUT
     # added to LutName but forgotten here used to be rejected at render time.
