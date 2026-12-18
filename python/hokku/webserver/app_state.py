@@ -24,6 +24,7 @@ from hokku.webserver.resource_budget import compute_budget
 from hokku.webserver.serve_scheduler import ServeScheduler
 
 if TYPE_CHECKING:
+    from hokku.webserver.gphotos_sync import GooglePhotosSyncManager
     from hokku.webserver.watcher import Watcher
 
 logger = logging.getLogger(__name__)
@@ -83,6 +84,7 @@ class AppState:
         self.manager = manager
         self.scheduler = scheduler
         self.watcher = watcher
+        self.gphotos_sync: GooglePhotosSyncManager | None = None
         self._zc = zc  # live Zeroconf instance (None if mDNS disabled)
         # Screen-flashing job manager. Independent of config, so it is created
         # once here and intentionally NOT rebuilt in reload().

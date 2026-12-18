@@ -964,6 +964,41 @@
   <input type="file" id="file-input" multiple accept="image/*,.heic,.heif,.avif,.tiff,.svg">
 </div>
 
+<div class="section-card" id="gphotos-card" style="margin-top:16px;">
+  <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
+    <h3 style="margin:0;">Google Photos Shared Album</h3>
+    <span id="gphotos-badge" class="processing-indicator idle">Not configured</span>
+  </div>
+  <p style="font-size:0.88em;color:var(--stone);margin-bottom:14px;">
+    Automatically pull photos from a shared Google Photos album. In Google Photos, open an album &rarr; <strong>Share</strong> &rarr; <strong>Create link</strong>, then paste it below. Manually uploaded photos are never touched.
+  </p>
+  <div class="config-row">
+    <label for="gphotos-url">Shared album link</label>
+    <input type="url" id="gphotos-url" placeholder="https://photos.app.goo.gl/..." style="flex:1;min-width:260px;">
+  </div>
+  <div class="config-row">
+    <label>Auto-sync</label>
+    <label class="toggle" style="min-width:auto;font-weight:400;">
+      <input type="checkbox" id="gphotos-enabled">
+      <span>Enabled</span>
+    </label>
+    <span class="info" style="margin-left:8px;">Every</span>
+    <input type="number" id="gphotos-interval" min="1" max="1440" value="15" style="width:72px;">
+    <span class="info">minutes</span>
+    <label class="toggle" style="min-width:auto;font-weight:400;margin-left:16px;">
+      <input type="checkbox" id="gphotos-prune" checked>
+      <span>Remove photos deleted from album</span>
+    </label>
+  </div>
+  <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:12px;">
+    <button type="button" class="btn btn-primary btn-small" id="gphotos-save-btn" onclick="saveGphotos(true)">Save &amp; Sync</button>
+    <button type="button" class="btn btn-secondary btn-small" id="gphotos-save-only-btn" onclick="saveGphotos(false)">Save</button>
+    <button type="button" class="btn btn-secondary btn-small" id="gphotos-sync-btn" onclick="syncGphotosNow()">Sync now</button>
+    <span id="gphotos-status-text" style="font-size:0.85em;color:var(--stone);"></span>
+  </div>
+  <div id="gphotos-error" style="display:none;margin-top:10px;font-size:0.85em;color:var(--vermilion);"></div>
+</div>
+
 </section><!-- /sec-images -->
 
 <!-- Connected Screens -->
@@ -2210,6 +2245,8 @@ function renderDitherPanel(panelId) {
   // 5. Dither kernel
   const kernelBody =
     fs('Algorithm', ['dither', 'algorithm'], [
+      ['color_dbs', 'Color DBS (HVS)'],
+      ['mbv_blue_noise', 'MBV Blue Noise (PARAWACS)'],
       ['floyd_steinberg', 'Floyd-Steinberg'],
       ['atkinson', 'Atkinson'],
       ['stucki', 'Stucki'],
@@ -4526,6 +4563,10 @@ async function refreshStatus() {
     lastBundledFirmwareVersions = data.bundled_firmware_versions || {};
     renderScreens(data.screens, lastBundledFirmwareVersions);
 
+    if (data.gphotos) {
+      renderGphotos(data.gphotos);
+    }
+
     // Memory budget: detected system memory + the derived decode budget / workers.
     const memInfoEl = document.getElementById('memory-budget-info');
     if (memInfoEl) {
@@ -4794,6 +4835,141 @@ function onMdnsToggle() {
   build();
   window.addEventListener('resize', build);
 })();
+
+// ── Google Photos Shared Album Sync ─────────────────────────────────
+let gphotosFormHydrated = false;
+let gphotosLastSavedUrl = '';
+
+function renderGphotos(payload, forceHydrate = false) {
+  if (!payload) return;
+  const cfg = payload.config || {};
+  const st = payload.status || {};
+  gphotosLastSavedUrl = cfg.album_url || '';
+
+  if (!gphotosFormHydrated || forceHydrate) {
+    const urlEl = document.getElementById('gphotos-url');
+    const enEl = document.getElementById('gphotos-enabled');
+    const intEl = document.getElementById('gphotos-interval');
+    const pruneEl = document.getElementById('gphotos-prune');
+    if (urlEl) urlEl.value = cfg.album_url || '';
+    if (enEl) enEl.checked = !!cfg.enabled;
+    if (intEl) intEl.value = cfg.interval_minutes || 15;
+    if (pruneEl) pruneEl.checked = cfg.prune_removed !== false;
+    gphotosFormHydrated = true;
+  }
+
+  const badge = document.getElementById('gphotos-badge');
+  const statusText = document.getElementById('gphotos-status-text');
+  const errEl = document.getElementById('gphotos-error');
+  const syncBtn = document.getElementById('gphotos-sync-btn');
+
+  if (badge) {
+    if (st.syncing) {
+      badge.className = 'processing-indicator';
+      badge.textContent = 'Syncing…';
+    } else if (!cfg.album_url) {
+      badge.className = 'processing-indicator idle';
+      badge.textContent = 'Not configured';
+    } else if (st.last_error) {
+      badge.className = 'processing-indicator';
+      badge.style.background = 'var(--vermilion)';
+      badge.style.borderColor = 'var(--vermilion)';
+      badge.textContent = 'Sync error';
+    } else {
+      badge.className = 'processing-indicator idle';
+      badge.style.background = '';
+      badge.style.borderColor = '';
+      badge.textContent = cfg.enabled ? `Auto-sync every ${cfg.interval_minutes || 15}m` : 'Paused';
+    }
+    if (!st.last_error || st.syncing || !cfg.album_url) {
+      badge.style.background = '';
+      badge.style.borderColor = '';
+    }
+  }
+
+  if (syncBtn) {
+    syncBtn.disabled = !!st.syncing || !cfg.album_url;
+  }
+
+  if (statusText) {
+    const parts = [];
+    if (st.album_title) parts.push(`Album: "${st.album_title}"`);
+    if (st.synced_count > 0 || st.album_photo_count > 0) {
+      parts.push(`${st.synced_count} synced`);
+    }
+    if (st.skipped_videos > 0) {
+      parts.push(`${st.skipped_videos} video(s) skipped`);
+    }
+    if (st.last_ok_at) {
+      parts.push(`Last synced ${st.last_ok_at.replace('T', ' ')}`);
+    }
+    statusText.textContent = parts.join(' · ');
+  }
+
+  if (errEl) {
+    if (st.last_error) {
+      errEl.textContent = st.last_error;
+      errEl.style.display = 'block';
+    } else {
+      errEl.textContent = '';
+      errEl.style.display = 'none';
+    }
+  }
+}
+
+async function saveGphotos(syncNow) {
+  const urlVal = (document.getElementById('gphotos-url').value || '').trim();
+  const enabledEl = document.getElementById('gphotos-enabled');
+  // Auto-enable on first-time link setup when clicking "Save & Sync".
+  if (syncNow && urlVal && !gphotosLastSavedUrl && !enabledEl.checked) {
+    enabledEl.checked = true;
+  }
+  const body = {
+    album_url: urlVal,
+    enabled: urlVal ? enabledEl.checked : false,
+    interval_minutes: parseInt(document.getElementById('gphotos-interval').value, 10) || 15,
+    prune_removed: document.getElementById('gphotos-prune').checked,
+    sync_now: !!syncNow && !!urlVal,
+  };
+  try {
+    const resp = await fetch('/hokku/api/gphotos', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      showToast(data.error || 'Could not save Google Photos settings');
+      const errEl = document.getElementById('gphotos-error');
+      if (errEl) {
+        errEl.textContent = data.error || 'Could not save Google Photos settings';
+        errEl.style.display = 'block';
+      }
+      return;
+    }
+    renderGphotos(data, true);
+    showToast(body.sync_now ? 'Saved — syncing Google Photos album…' : 'Google Photos settings saved');
+    setTimeout(refreshStatus, 1200);
+  } catch (e) {
+    showToast('Network error saving Google Photos settings');
+  }
+}
+
+async function syncGphotosNow() {
+  try {
+    const resp = await fetch('/hokku/api/gphotos/sync', { method: 'POST' });
+    const data = await resp.json();
+    if (!resp.ok) {
+      showToast(data.error || 'Sync failed');
+      return;
+    }
+    renderGphotos(data, false);
+    showToast('Syncing Google Photos album…');
+    setTimeout(refreshStatus, 1200);
+  } catch (e) {
+    showToast('Network error triggering sync');
+  }
+}
 
 // Initial load: fetch config once, then start polling volatile status only.
 loadConfig().then(refreshStatus);

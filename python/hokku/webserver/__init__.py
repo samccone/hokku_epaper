@@ -13,6 +13,7 @@ from hokku.screens import huessen_epf1301
 from hokku.webserver.app_config import AppConfig
 from hokku.webserver.app_state import AppState, build_manager
 from hokku.webserver.flask_app import _read_git_describe, create_app
+from hokku.webserver.gphotos_sync import GooglePhotosSyncManager
 from hokku.webserver.image_classifier import ImageClassifier
 from hokku.webserver.mdns import start_mdns
 from hokku.webserver.serve_scheduler import ServeScheduler
@@ -81,6 +82,11 @@ def main() -> None:
     state = AppState(config, classifier, manager, scheduler)
     watcher = Watcher(state)
     state.watcher = watcher
+    state.gphotos_sync = GooglePhotosSyncManager(
+        state,
+        config_path.parent / "gphotos_sync.json",
+        start_thread=True,
+    )
     app = create_app(state, config_path=config_path)
 
     version, _ = _read_git_describe()
@@ -108,6 +114,7 @@ def main() -> None:
     # Fail fast if port is taken — Werkzeug's own error can be missed and
     # leaves you debugging a stale process serving stale content.
     _probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    _probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         _probe.bind(("0.0.0.0", config.port))  # noqa: S104 — intentional: server binds all interfaces
     except OSError as exc:

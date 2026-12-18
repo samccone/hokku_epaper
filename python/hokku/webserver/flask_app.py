@@ -48,6 +48,7 @@ from hokku.webserver.app_config import AppConfig
 from hokku.webserver.app_state import AppState
 from hokku.webserver.dither_streaming_numba import NumbaStreamingDither
 from hokku.webserver.firmware_library import FirmwareStore
+from hokku.webserver.gphotos_sync import GooglePhotosSyncError, GooglePhotosSyncManager
 from hokku.webserver.image_abc import transform_bboxes_to_canvas_norm
 from hokku.webserver.image_classifier import Observations
 from hokku.webserver.image_config import (
@@ -274,6 +275,17 @@ def create_app(
         always reflects on-disk downloads/pins, mirroring how handlers read
         ``state.config`` fresh each request."""
         return FirmwareStore(Path(state.config.firmware_dir))
+
+    def _gphotos_manager() -> GooglePhotosSyncManager:
+        """Return the live GooglePhotosSyncManager (lazily initialized if absent)."""
+        if state.gphotos_sync is None:
+            state_dir = config_path.parent if config_path is not None else Path(state.config.cache_dir)
+            state.gphotos_sync = GooglePhotosSyncManager(
+                state,
+                state_dir / "gphotos_sync.json",
+                start_thread=False,
+            )
+        return state.gphotos_sync
 
     # ── Firmware-facing ────────────────────────────────────────
 
@@ -1289,8 +1301,54 @@ def create_app(
                 # what will actually be served. Equals the bundled version when
                 # nothing has been downloaded or pinned.
                 "bundled_firmware_versions": _firmware_store().effective_versions(),
+                "gphotos": _gphotos_manager().snapshot(),
             }
         )
+
+    # ── API: Google Photos shared album sync ───────────────────
+
+    @app.route("/hokku/api/gphotos", methods=["GET"])
+    def api_gphotos_get():
+        return jsonify(_gphotos_manager().snapshot())
+
+    @app.route("/hokku/api/gphotos", methods=["PUT"])
+    def api_gphotos_put():
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify({"error": "expected JSON object"}), 400
+        allowed = {"album_url", "enabled", "interval_minutes", "prune_removed", "max_photos", "sync_now"}
+        unknown = set(body) - allowed
+        if unknown:
+            return jsonify({"error": f"unknown field(s): {', '.join(sorted(unknown))}"}), 400
+        mgr = _gphotos_manager()
+        try:
+            snap = mgr.update_config(
+                album_url=body["album_url"] if "album_url" in body else None,
+                enabled=body["enabled"] if "enabled" in body else None,
+                interval_minutes=body["interval_minutes"] if "interval_minutes" in body else None,
+                prune_removed=body["prune_removed"] if "prune_removed" in body else None,
+                max_photos=body["max_photos"] if "max_photos" in body else None,
+            )
+            if body.get("sync_now") and snap["config"]["album_url"]:
+                snap = mgr.trigger_sync_async()
+        except GooglePhotosSyncError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify({"ok": True, **snap})
+
+    @app.route("/hokku/api/gphotos/sync", methods=["POST"])
+    def api_gphotos_sync():
+        mgr = _gphotos_manager()
+        wait = request.args.get("wait") == "1"
+        try:
+            if wait:
+                if not mgr.snapshot()["config"]["album_url"]:
+                    raise GooglePhotosSyncError("No Google Photos shared album URL configured.")
+                snap = mgr.sync_once()
+            else:
+                snap = mgr.trigger_sync_async()
+        except GooglePhotosSyncError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify({"ok": True, **snap})
 
     @app.route("/hokku/api/config", methods=["GET"])
     def api_config_get():
