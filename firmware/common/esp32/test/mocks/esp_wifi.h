@@ -29,6 +29,10 @@ typedef struct {
     uint8_t primary;
 } wifi_ap_record_t;
 
+typedef struct {
+    uint8_t reason;
+} wifi_event_sta_disconnected_t;
+
 typedef struct { int _placeholder; } wifi_init_config_t;
 #define WIFI_INIT_CONFIG_DEFAULT() {0}
 
